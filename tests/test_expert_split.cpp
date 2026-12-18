@@ -2,8 +2,9 @@
 // arithmetic (prompt_pair_rows, cap_prompt_pairs), against the design's documented rules and
 // byte accounting (CPU_PREFILL_OFFLOAD_DESIGN.md sections 5.4-6): the makespan balance over the
 // copy and CPU lines, the T* byte ceiling that disables the share above the traffic threshold,
-// the CPU ceiling's margin, the fewest-pairs-first order, the eight-call probe -- and the
-// compacted product buffer's 128 MiB pair cap at the design's shapes.
+// the CPU ceiling's margin, the fewest-pairs-first order, the eight-call probe, the per-suffix
+// busy-window D2H accounting -- and the compacted product buffer's 128 MiB pair cap at the
+// design's shapes.
 //
 // The hand-computed expectations use a fresh split's exact prior lines, which the header states:
 // copies t = 10 + 50x us for x megabytes (about 20 GB/s), CPU products t = 20 + 100w us. With no
@@ -13,6 +14,7 @@
 #include "core/expert_split.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <numeric>
@@ -35,11 +37,13 @@ void check(bool condition, const std::string& label) {
 
 // The design's rule over a fresh split's prior lines, worked independently of the implementation:
 // T_GPU(g) = 10 + 50 * g*megabytes (0 for g == 0); T_CPU(c) = 20 + 100 * work + 10 + 50 * traffic,
-// with traffic = tokens*hidden*2/1e6 + call_pairs*hidden*4/1e6; the byte ceiling skips a split
-// whose saved expert bytes are less than its traffic; the CPU ceiling skips one whose T_CPU exceeds
-// twice the GPU's by more than 1 us; the makespan picks the soonest max(T_GPU, T_CPU) below the
-// no-share baseline. `uses` most first, the CPU the tail.
-std::size_t oracle(std::span<const int> uses, double megabytes, std::uint32_t tokens, int hidden) {
+// with traffic = d2h(g) + call_pairs*hidden*4/1e6, d2h(g) the supplied busy-window suffix table
+// or the whole input plane tokens*hidden*2/1e6; the byte ceiling skips a split whose saved expert
+// bytes are less than its traffic; the CPU ceiling skips one whose T_CPU exceeds twice the GPU's
+// by more than 1 us; the makespan picks the soonest max(T_GPU, T_CPU) below the no-share baseline.
+// `uses` most first, the CPU the tail.
+std::size_t oracle(std::span<const int> uses, double megabytes, std::uint32_t tokens, int hidden,
+                   std::span<const double> d2h_megabytes = {}) {
     const std::size_t n = uses.size();
     std::vector<double> work(n + 1, 0.0);
     std::vector<long long> call_pairs(n + 1, 0);
@@ -49,11 +53,12 @@ std::size_t oracle(std::span<const int> uses, double megabytes, std::uint32_t to
         work[i]       = work[i + 1] + megabytes * (1.0 + 0.25 * double(std::max(uses[i], 1) - 1));
         call_pairs[i] = call_pairs[i + 1] + uses[i];
     }
-    const double d2h      = double(tokens) * double(hidden) * 2 / 1e6;
+    const double full_d2h = double(tokens) * double(hidden) * 2 / 1e6;
     std::size_t gpu       = n;
     double soonest        = 10.0 + 50.0 * double(n) * megabytes;
     for (std::size_t g = n; g-- > 0;) {
         const std::size_t cpu     = n - g;
+        const double d2h          = d2h_megabytes.empty() ? full_d2h : d2h_megabytes[g];
         const double traffic      = d2h + double(call_pairs[g]) * double(hidden) * 4 / 1e6;
         if (double(cpu) * megabytes < traffic) { continue; } // the T* byte ceiling
         const double copies       = g == 0 ? 0.0 : 10.0 + 50.0 * double(g) * megabytes;
@@ -161,6 +166,139 @@ void edges_and_oracle_grid() {
     }
 }
 
+// The busy-window D2H suffix table: each suffix's windows counted once at the window's BF16
+// bytes, the last window only as wide as the call, and the planner using it for the traffic
+// ceiling and time where the whole input plane would have overcharged a small share.
+void prompt_window_d2h_accounting() {
+    // Three experts (most pairs first): expert 0's tokens in windows 0 and 2, expert 1's in
+    // window 1, expert 2's in window 2. Suffixes g = 3, 2, 1, 0 touch 0, 1, 2, 3 windows of
+    // 64 tokens x 2560 x 2 B = 327,680 B each.
+    const std::uint32_t offsets0[] = {0, 2, 3, 4};
+    const std::int32_t tokens0[]   = {0, 128, 64, 130};
+    const auto d0 = ExpertSplit::prompt_d2h_suffix(offsets0, tokens0, 512, 64, 2560);
+    check(d0.size() == 4, "the suffix table has one entry per split");
+    const double window_mb = 64.0 * 2560.0 * 2.0 / 1e6;
+    check(d0[3] == 0.0, "no CPU expert copies no window");
+    auto near = [](double a, double b) { return std::abs(a - b) < 1e-12; };
+    check(near(d0[2], window_mb), "one busy window's plane");
+    check(near(d0[1], 2.0 * window_mb), "two busy windows' planes");
+    check(near(d0[0], 3.0 * window_mb), "three busy windows' planes");
+    // Repeated tokens in one window count once. The last window is as wide as the call.
+    const std::uint32_t offsets1[] = {0, 3, 4};
+    const std::int32_t tokens1[]   = {0, 1, 63, 199};
+    const auto d1 = ExpertSplit::prompt_d2h_suffix(offsets1, tokens1, 200, 64, 2048);
+    const double full = 64.0 * 2048.0 * 2.0 / 1e6, tail = 8.0 * 2048.0 * 2.0 / 1e6;
+    check(near(d1[2], 0.0), "no experts, no window");
+    check(near(d1[1], tail), "the last window copies its eight columns");
+    check(near(d1[0], full + tail), "window 0 once despite two tokens, plus the tail");
+    // Invalid input is refused rather than mispricing a split.
+    const std::uint32_t bad_offsets[] = {1, 0};
+    const std::int32_t bad_tokens[]   = {0};
+    bool threw = false;
+    try {
+        (void)ExpertSplit::prompt_d2h_suffix(bad_offsets, bad_tokens, 64, 64, 2560);
+    } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "unsorted offsets are refused");
+    threw = false;
+    const std::uint32_t offsets2[] = {0, 1};
+    const std::int32_t out_of_call[] = {64};
+    try {
+        (void)ExpertSplit::prompt_d2h_suffix(offsets2, out_of_call, 64, 64, 2560);
+    } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "a token outside the call is refused");
+    threw = false;
+    try {
+        ExpertSplit short_table;
+        (void)short_table.cpu_count_prompt(uniform_pairs(4, 1), 1.0, 512, 2560, 0,
+                                           std::vector<double>{0.0, 0.0, 0.0});
+    } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "a D2H suffix table of the wrong length is refused");
+
+    // One expert whose single pair sits in window 0 of a 512-token call: the whole input plane
+    // (2.62 MB) would fail the byte ceiling against the 1 MB expert it saves, while the one busy
+    // window (0.33 MB) plus its product (0.01 MB) lets the split through. The planner and the
+    // independent oracle agree with the suffix table, and the whole-plane rule takes none.
+    const auto uses = uniform_pairs(3, 1);
+    const auto d2h  = std::vector<double>{window_mb, window_mb, window_mb, 0.0};
+    ExpertSplit split;
+    const std::size_t with_windows =
+        split.cpu_count_prompt(uses, 1.0, 512, 2560, 0, d2h);
+    check(with_windows == 1, "busy-window traffic lets a one-expert split pay");
+    check(with_windows == oracle(uses, 1.0, 512, 2560, d2h),
+          "busy-window traffic matches the oracle");
+    ExpertSplit whole_plane;
+    check(whole_plane.cpu_count_prompt(uses, 1.0, 512, 2560) == 0,
+          "the whole input plane's traffic rejects the same split");
+
+    // The oracle agrees with the implementation over synthetic suffix tables: each expert's
+    // tokens land in a random window, suffixes accumulate the distinct windows.
+    std::mt19937 rng(20261218);
+    for (int trial = 0; trial < 100; ++trial) {
+        const std::size_t n = 4 + rng() % 64;
+        const std::uint32_t tokens = 65 + rng() % 4096;
+        const std::uint32_t window = 16 + rng() % 113;
+        const int hidden = rng() % 2 ? 2560 : 2048;
+        std::vector<int> pairs(n);
+        std::vector<std::uint32_t> offsets(n + 1, 0);
+        std::vector<std::int32_t> expert_tokens;
+        for (std::size_t i = 0; i < n; ++i) {
+            pairs[i] = 1 + int(rng() % 40);
+            offsets[i + 1] = offsets[i] + std::uint32_t(pairs[i]);
+            for (int j = 0; j < pairs[i]; ++j) {
+                expert_tokens.push_back(std::int32_t(rng() % tokens));
+            }
+        }
+        std::sort(pairs.begin(), pairs.end(), std::greater<int>()); // most first, as stage_wide
+        const auto table = ExpertSplit::prompt_d2h_suffix(offsets, expert_tokens, tokens,
+                                                          window, hidden);
+        for (std::size_t g = 0; g <= n; ++g) {
+            if (g < n) {
+                check(table[g] >= table[g + 1], "a larger suffix touches at least as many windows");
+            }
+        }
+        check(table[n] == 0.0, "the empty suffix copies nothing");
+        ExpertSplit fresh;
+        const std::size_t got =
+            fresh.cpu_count_prompt(pairs, 1.0, tokens, hidden, 0, table);
+        const std::size_t want = oracle(pairs, 1.0, tokens, hidden, table);
+        check(got == want, "suffix-table oracle trial " + std::to_string(trial));
+        check(got <= n, "the suffix-table share never exceeds the call");
+    }
+}
+
+// The planner's CPU line must come from CPU work, not from the copy waits that used to be
+// sampled into it: with clean samples matching the line, a field-shaped call keeps a large share
+// (~28% of 290 missing experts); stall-inflated samples shrink the share well below it.
+void clean_cpu_samples_keep_the_share() {
+    std::vector<int> pairs;
+    for (int i = 0; i < 290; ++i) {
+        pairs.push_back(std::max(1, 300 / (i + 1) + 1));
+    }
+    std::sort(pairs.begin(), pairs.end(), std::greater<int>());
+    auto run = [&](bool stalled) {
+        ExpertSplit split;
+        std::size_t share = 0;
+        for (int call = 0; call < 80; ++call) {
+            share = split.cpu_count_prompt(pairs, 3.8, 4096, 2560);
+            // The call's CPU work of the chosen split (most paired first, CPU takes the tail).
+            double work = 0;
+            for (std::size_t i = pairs.size() - share; i < pairs.size(); ++i) {
+                work += ExpertSplit::cpu_work(3.8, pairs[i]);
+            }
+            split.computed(work, 20.0 + 100.0 * work + (stalled ? 45000.0 : 0.0));
+            split.copied(800.0, 800.0 * 50.0);
+        }
+        return share;
+    };
+    const std::size_t clean   = run(false);
+    const std::size_t stalled = run(true);
+    check(clean >= std::size_t(0.20 * double(pairs.size())),
+          "clean CPU samples keep a 20-30% share: " + std::to_string(clean));
+    check(stalled * 2 < clean,
+          "stall-inflated CPU samples shrink the share: " + std::to_string(stalled) +
+              " vs " + std::to_string(clean));
+}
+
 // The compacted product buffer's rows: the 128 MiB cap at the product widths (hidden 2560 or
 // 2048, FP32), and the pair clamp that drops the share's most-paired experts first until its
 // products fit. The clamp's oracle keeps the k least-paired of the CPU's experts by prefix sums,
@@ -222,6 +360,8 @@ int main() {
         byte_ceiling_disables_the_share();
         makespan_balance_picks();
         edges_and_oracle_grid();
+        prompt_window_d2h_accounting();
+        clean_cpu_samples_keep_the_share();
         product_cap_arithmetic();
     } catch (const std::exception& e) {
         std::cerr << "threw: " << e.what() << '\n';

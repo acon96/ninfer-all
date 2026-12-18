@@ -129,7 +129,8 @@ struct MissOptions {
     double prefill_cpu_share     = 0.0;
     // Instead of a fixed prompt share, the split whose copies, CPU products and activation/product
     // traffic end soonest by times fitted to the earlier prompt calls (none until a minimum sample
-    // count: the first calls take no share).
+    // count: the first calls take no share). The CPU line takes the product phases only, and the
+    // activation traffic is the busy token windows the split copies.
     bool prefill_balance         = false;
     // Tokens of one window a prompt-wide call's CPU jobs take, bounding the D2H input slice, the
     // quantized activations and each expert's columns per window; the call's compacted products

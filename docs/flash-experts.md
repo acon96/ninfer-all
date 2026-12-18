@@ -320,8 +320,8 @@ tokens/s on the 48-token windows and decoded 176.3-181.2 instead of 173.3-177.3 
 `1`, `0.75` and `0.5` 43.4, 51.4 and 65.3. An expert the CPU computed takes no slot and crosses no
 bus; the expert cache's rounds decide whether it enters the cache ([the expert
 cache](#the-expert-cache)). The CPU threads are pinned one to a physical core and spin while
-requests decode, so a call's products start without a wake-up; the thread that drives the GPU is
-left unpinned.
+requests decode or a prompt's CPU windows compute, so a call's products start without a wake-up;
+the thread that drives the GPU is left unpinned.
 
 The default pool has a thread per physical core, and leaves one usable CPU in eight free where cores
 have no second hardware thread. Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
@@ -384,15 +384,21 @@ expert to the CPU, not only the few-pair ones: a prompt chunk routes enough pair
 the matrix kernel's arithmetic no longer matches the CPU's vector products, so under this option the
 prompt's last bits may differ from a share-off run. A fixed share (for example `0.25`) picks the
 same experts every run and stays reproducible; `auto` fits the split to the prompt calls' own copy
-and product times -- with the call's activation and product traffic counted -- and takes no share
-until its first few prompt calls, so it may vary near-tie tokens between runs.
+and CPU product times -- the CPU product phases only, leaving out the copies' waits and the GPU
+rounds' host enqueue -- prices the busy token windows a candidate split actually copies rather
+than the whole input plane, and takes no share until its first few prompt calls, so it may vary
+near-tie tokens between runs.
 
 The call's tokens run through the CPU in windows of 64 (`MissOptions::cpu_window`, 16..256): each
-window's BF16 activations cross the bus on the rank's copy stream while the window before it
-computes, a window no CPU expert takes is skipped outright, and the products come back compacted --
-one FP32 row per CPU pair, at most 128 MiB per call, the share giving way from its most-paired
-expert first -- with each row's call pair index, so the second stage adds them into the same
-2^-32 fixed-point sum as its own, in any order. The GPU keeps the matrix kernel for the rest.
+window's BF16 activations cross the bus on a stream of their own beside the rank's expert copy
+stream, while the window before it computes, so a window's copy is never ordered behind the GPU's
+expert-copy rounds; a window no CPU expert takes is skipped outright, and a window's jobs and
+activation buffers are reused across windows and calls. The CPU workers spin while the windows
+compute, and only the window's tokens that route to a CPU expert are quantized. The products come
+back compacted -- one FP32 row per CPU pair, at most 128 MiB per call, the share giving way from
+its most-paired expert first -- with each row's call pair index, so the second stage adds them into
+the same 2^-32 fixed-point sum as its own, in any order. The GPU keeps the matrix kernel for the
+rest.
 
 This is a short-chunk feature. The CPU's experts cross no bus as *weights*, but their activations
 (D2H) and products (H2D) do, and the planner's byte ceiling skips any split whose saved expert

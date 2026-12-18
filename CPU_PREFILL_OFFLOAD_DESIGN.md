@@ -467,6 +467,12 @@ Existing sizes to update in code: `ExpertCpuOptions::input_bytes`/`product_bytes
 `expert_misses.cu` lines ~438-477 (`input_bytes`, `rank.products`, `host_m`), and the
 `ExpertCpuProducts::Work`/`Done` interface (5.7).
 
+The planner charges the activation traffic a split actually makes: `ExpertSplit::prompt_d2h_suffix`
+counts each busy token window's whole BF16 plane once (the last window only as wide as the call),
+so a small share whose tokens fall in a few windows pays for those windows rather than the whole
+input plane above. Window-granular skipping remains the shipped filter; per-token filtering within
+a window is the open 5.4 item.
+
 ### 5.5 Planner and cost model
 
 **Order: fewest pairs first.** Copy cost per expert is `s_e / B_link`, constant in the
@@ -483,7 +489,8 @@ running concurrently, the call's time is `max(T_CPU(x), T_GPU_DMA(x))`. Choose `
 them, where
 
 - `T_GPU_DMA(x) = (copy bytes of the (1-x) GPU experts) / B_link + T_GPU_compute(1-x)`,
-- `T_CPU(x) = (CPU product time of the x experts' pairs) + T_D2H(x) + T_H2D(x)`,
+- `T_CPU(x) = (CPU product time of the x experts' pairs) + T_D2H(x) + T_H2D(x)`, with T_D2H the
+  busy windows' BF16 planes that split copies (5.4) and T_H2D its compacted products,
 
 and the split cannot exceed the traffic threshold `T*` (section 6): if the call/span is wider
 than T* at the chosen x, no share pays, because the activation/product traffic outweighs the
