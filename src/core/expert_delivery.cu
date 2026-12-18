@@ -1903,7 +1903,11 @@ struct ExpertDelivery::Impl {
         work.inputs   = static_cast<const std::byte*>(host_inputs->data());
         work.products = static_cast<std::byte*>(host_products->data());
         work.pool     = pool.get();
-        const auto [used, microseconds] = options.cpu.products->compute(work);
+        // No structured binding here: nvcc's EDG frontend rejects binding fewer names than
+        // Done's members.
+        const auto done    = options.cpu.products->compute(work);
+        const std::size_t used               = done.bytes;
+        const double microseconds            = done.microseconds;
         if (used > options.cpu.product_bytes) {
             throw std::logic_error("expert delivery: CPU products exceed their buffer");
         }
