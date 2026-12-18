@@ -122,6 +122,11 @@ private:
     std::vector<std::int32_t> sums_, first_sums_;
 };
 
+// Tokens an activation may hold for the vector rows: past this the rows are the scalar ones
+// (kMaxTokens in gguf_expert_cpu_x86_rows.h), an order of magnitude slower a pair, so a caller
+// holding more tokens of one matrix issues several products of at most this width.
+inline constexpr int kGgufCpuVectorTokens = 16;
+
 // y[t * y_stride + r] = row r . x[t] for rows [row_begin, row_end) and every prepared token.
 void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                    float* y, std::size_t y_stride, GgufCpuBackend backend);

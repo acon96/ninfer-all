@@ -404,10 +404,12 @@ rest.
 An expert's weights are read once per window it takes a token in, so the window width sets the CPU's
 weight traffic: at 64 tokens a window, an expert with six pairs reads its weights six times.
 `NINFER_PREFILL_CPU_WINDOW` forces another width (16..4096 tokens, an A/B route for diagnosis rather
-than a serving mode) -- one as wide as the prompt chunk gives every CPU expert a single job with all
-its pairs and one weight read, which is the shape the window loop approaches at its widest. The
-prompt debug line names the window count with the pairs, so `1 window` is the wide shape and 64 is
-the default.
+than a serving mode) -- one as wide as the prompt chunk reads each expert's weights for the whole
+call at once instead of once per window. Inside a window an expert's tokens are cut into blocks of
+the width the CPU's vector rows cover in one weight pass (16): past it the rows are the scalar ones,
+measured fifty times slower a token, so a hot expert pays one weight read per block of its 16 tokens.
+The prompt debug line names the window and job counts with the pairs and the widest expert's fan-in,
+so `1 window` is the wide shape and 64 is the default.
 
 This is a short-chunk feature. The CPU's experts cross no bus as *weights*, but their activations
 (D2H) and products (H2D) do, and the planner's byte ceiling skips any split whose saved expert

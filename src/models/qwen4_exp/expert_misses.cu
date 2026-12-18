@@ -1189,14 +1189,16 @@ struct ExpertMisses::Impl {
     }
 
     // One prompt-wide CPU call's timing (compute_prompt_windows): the CPU product phases' time
-    // across its windows (`side` and the copies' waits left out), the whole function's, and how
-    // many windows took a token of a CPU expert (one is the expert-major shape, where an expert's
-    // whole call's pairs compute in one job).
+    // across its windows (`side` and the copies' waits left out), the whole function's, how many
+    // windows took a token of a CPU expert (one is the expert-major shape), how many jobs those
+    // windows made, and the widest expert's pairs in one window (its fan-in, in blocks of
+    // kGgufCpuVectorTokens tokens).
     struct PromptTiming {
         double cpu_microseconds  = 0;
         double wall_microseconds = 0;
         std::size_t busy_windows = 0;
         int widest_expert        = 0;
+        std::size_t jobs         = 0;
         CpuPhases phases;
     };
 
@@ -1209,8 +1211,9 @@ struct ExpertMisses::Impl {
     // CPU-pair order -- product_pairs maps each row to the call's pair, so the second stage adds
     // them into its fixed-point sum whatever the window order. The per-window jobs and their
     // activation buffers are kept in `pw_jobs` across windows and calls, and each expert's own
-    // activation holds its own rows. A window as wide as the call is the expert-major shape: one
-    // job per expert, its weights read once (see NINFER_PREFILL_CPU_WINDOW). Returns the CPU product
+    // activation holds its own rows. A window as wide as the call is the expert-major shape: each
+    // expert's tokens cross the bus once and its weights are read once per block of
+    // kGgufCpuVectorTokens of them (see NINFER_PREFILL_CPU_WINDOW). Returns the CPU product
     // phases' microseconds (the planner's CPU time), the whole wall time and the busy window count;
     // `issue` (the GPU's rounds) runs during the first window's products.
     template <class Side>
@@ -1225,6 +1228,7 @@ struct ExpertMisses::Impl {
         std::int32_t first = 0;
         double cpu_us      = 0;
         int widest         = 0;
+        std::size_t jobs   = 0;
         CpuPhases phases;
         rank.prompt_d2h = 0, rank.prompt_h2d = 0;
         // The parity of the plane the next window copies into, and of the one to compute: one
@@ -1276,16 +1280,27 @@ struct ExpertMisses::Impl {
                 const auto to   = std::lower_bound(from, job.tokens.end(), std::int32_t(w1));
                 if (from == to) { continue; }
                 widest = std::max(widest, int(to - from));
-                if (active == pw_jobs.size()) { pw_jobs.emplace_back(); }
-                CpuExpert& window_job = pw_jobs[active++];
-                window_job.expert    = job.expert;
-                window_job.bytes     = job.bytes;
-                window_job.pairs.clear();
-                window_job.tokens.clear();
-                for (auto at = from; at != to; ++at) {
-                    const std::size_t j = std::size_t(at - job.tokens.begin());
-                    window_job.pairs.push_back(job.pairs[j]);
-                    window_job.tokens.push_back(*at - std::int32_t(w0));
+                // The vector rows compute an activation of at most kGgufCpuVectorTokens tokens in
+                // one weight pass and take the scalar rows past it, an order of magnitude slower a
+                // pair (measured on the rig: a hot expert's pairs cost 10x the others once its
+                // block passed 16 tokens). A wide window's hot expert is therefore cut into blocks
+                // of that width: its weights are read once per block, which is what the rows are
+                // built to amortize over.
+                for (auto at = from; at != to;) {
+                    const auto stop = std::min(at + ops::kGgufCpuVectorTokens, to);
+                    if (active == pw_jobs.size()) { pw_jobs.emplace_back(); }
+                    CpuExpert& window_job = pw_jobs[active++];
+                    window_job.expert = job.expert;
+                    window_job.bytes  = job.bytes;
+                    window_job.pairs.clear();
+                    window_job.tokens.clear();
+                    for (auto one = at; one != stop; ++one) {
+                        const std::size_t j = std::size_t(one - job.tokens.begin());
+                        window_job.pairs.push_back(job.pairs[j]);
+                        window_job.tokens.push_back(*one - std::int32_t(w0));
+                    }
+                    ++jobs;
+                    at = stop;
                 }
             }
             if (active > 0) {
@@ -1305,7 +1320,7 @@ struct ExpertMisses::Impl {
         const auto done = Clock::now();
         return {cpu_us,
                 std::chrono::duration<double, std::micro>(done - started).count(), busy, widest,
-                phases};
+                jobs, phases};
     }
 
     static double expert_megabytes(const MissLayer& layer) {
@@ -2023,6 +2038,7 @@ struct ExpertMisses::Impl {
             double cpu_microseconds  = 0;
             double wall_microseconds = 0;
             std::size_t busy_windows = 0;
+            std::size_t jobs         = 0;
             int widest_expert        = 0;
             CpuPhases phases;
             if (prompt) {
@@ -2031,6 +2047,7 @@ struct ExpertMisses::Impl {
                 cpu_microseconds  = timing.cpu_microseconds;
                 wall_microseconds = timing.wall_microseconds;
                 busy_windows      = timing.busy_windows;
+                jobs              = timing.jobs;
                 widest_expert     = timing.widest_expert;
                 phases            = timing.phases;
             } else {
@@ -2048,12 +2065,13 @@ struct ExpertMisses::Impl {
                     ninfer::runtime::publish_diagnostic(
                         options.diagnostic, DiagnosticLevel::Debug,
                         "qwen4_exp: prompt layer %zu, %u tokens: the CPU computes %zu of %zu "
-                        "missing experts (%d pairs, %zu window%s of %u, widest expert %d pairs), "
+                        "missing experts (%d pairs, %zu window%s of %u, %zu jobs, widest expert "
+                        "%d pairs), "
                         "%.1f MiB of expert copies avoided for %.1f MiB D2H and %.1f MiB H2D in "
                         "%.1f ms CPU (%.1f ms wall): quantize %.1f, gate and up %.1f (rounds' host "
                         "enqueue %.1f of it), middle %.1f, down %.1f ms",
                         index, tokens, cpu_count, order.size(), cpu_pairs, busy_windows,
-                        busy_windows == 1 ? "" : "s", prefill_window, widest_expert,
+                        busy_windows == 1 ? "" : "s", prefill_window, jobs, widest_expert,
                         double(cpu_count) * double(staged_size(layer)) / 1048576.0,
                         double(rank.prompt_d2h) / 1048576.0, double(rank.prompt_h2d) / 1048576.0,
                         cpu_microseconds / 1000.0, wall_microseconds / 1000.0,

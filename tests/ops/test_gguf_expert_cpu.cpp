@@ -845,6 +845,38 @@ void check_silu(std::mt19937& rng) {
 
 } // namespace
 
+// The Engine splits one matrix's tokens over several products when it takes more tokens than the
+// vector rows cover in a weight pass (kGgufCpuVectorTokens): a prompt's hot expert is cut into
+// blocks of that width, while one call of the same tokens takes the scalar rows. The products must
+// not depend on where the split falls, so every block's products equal the whole call's.
+void check_blocked(QType format, int rows, int k, int tokens, std::mt19937& rng) {
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    const Matrix m = make(format, rows, k, rng);
+    std::vector<std::uint16_t> x(std::size_t(tokens) * std::size_t(m.k));
+    for (auto& v : x) { v = bf16(normal(rng)); }
+    const GgufCpuMatrix w{m.format, m.bytes.data(), m.row_bytes, m.rows, m.k};
+    std::vector<float> whole(std::size_t(tokens) * m.rows), split(whole.size());
+    GgufCpuActivation a(tokens, m.k);
+    a.prepare_bf16(m.format, x.data(), m.k, tokens);
+    gguf_cpu_rows(w, a, 0, m.rows, whole.data(), m.rows, GgufCpuBackend::Scalar);
+    for (const auto backend : {GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
+                               GgufCpuBackend::Avx512Vnni}) {
+        if (!gguf_cpu_backend_available(backend)) { continue; }
+        std::fill(split.begin(), split.end(), 0.0F);
+        for (int begin = 0; begin < tokens; begin += kGgufCpuVectorTokens) {
+            const int count = std::min(tokens - begin, kGgufCpuVectorTokens);
+            GgufCpuActivation part(count, m.k);
+            part.prepare_bf16(m.format, x.data() + std::size_t(begin) * m.k, m.k, count);
+            gguf_cpu_rows(w, part, 0, m.rows, split.data() + std::size_t(begin) * m.rows, m.rows,
+                          backend);
+        }
+        require(whole == split, "a matrix split at the vector rows' width differs from the whole one");
+        std::cout << gguf_cpu_backend_name(backend) << " format " << int(format) << " " << m.rows
+                  << "x" << m.k << " in blocks of " << kGgufCpuVectorTokens << ": " << tokens
+                  << " tokens equal the whole call\n";
+    }
+}
+
 int main() {
     try {
         std::mt19937 rng(20261009);
@@ -872,6 +904,14 @@ int main() {
             const Matrix gate_up = make(format, 1408, 2816, rng);
             for (const int tokens : {1, 2, 3, 8, 9}) { check(gate_up, tokens, rng); }
             require(gguf_cpu_supported(format), "a K-quant is not supported");
+        }
+        // A prompt's hot expert takes more tokens than the vector rows cover in one weight pass, so
+        // the CPU share cuts it into blocks of that width (the Qwen3.8-Flash-Next expert shapes).
+        for (const QType format : {QType::GGUF_Q5_K, QType::GGUF_Q3_K, QType::GGUF_Q8_0}) {
+            for (const int tokens : {17, 33}) {
+                check_blocked(format, 640, 2560, tokens, rng);
+                check_blocked(format, 2560, 640, tokens, rng);
+            }
         }
         // The i-quants hold the gate and up projections (k = 2560, ten 256-value blocks).
         for (const QType format : {QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S,
