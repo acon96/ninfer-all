@@ -494,7 +494,8 @@ struct HybridExpertOptions {
     // measured CPU and bus times; Flash-Next native experts copy every miss.
     std::optional<float> dma_share;
     // GGUF host experts: share 0..1 of a single-chunk prompt's wide call's missing experts the
-    // CPU computes on the vector arithmetic, in token windows (Qwen3.8-Flash-Next, Qwen4 only).
+    // CPU computes on the vector arithmetic, in token windows (Qwen3.8-Flash-Next, Qwen4-35B-A3B,
+    // Mistral 5, DeepSeek-V4.1).
     // The prompt's last bits may then differ from a share-off run; a fixed share stays
     // reproducible run to run, a fitted one may not. Unset (default): off.
     std::optional<float> prefill_cpu_share;

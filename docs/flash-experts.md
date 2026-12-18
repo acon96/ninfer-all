@@ -378,16 +378,19 @@ measured CPU share, and 48.1 and 48.4 tok/s with the CPU computing every miss, t
 
 ### The prompt-width share
 
-`--expert-prefill-cpu-share auto|0..1` (off by default; Qwen3.8-Flash-Next and Qwen4-35B-A3B, GGUF
-host experts with staged misses) gives a single-chunk prompt's wide call a share of *every* missing
-expert to the CPU, not only the few-pair ones: a prompt chunk routes enough pairs per expert that
-the matrix kernel's arithmetic no longer matches the CPU's vector products, so under this option the
-prompt's last bits may differ from a share-off run. A fixed share (for example `0.25`) picks the
-same experts every run and stays reproducible; `auto` fits the split to the prompt calls' own copy
-and CPU product times -- the CPU product phases only, leaving out the copies' waits and the GPU
-rounds' host enqueue -- prices the busy token windows a candidate split actually copies rather
-than the whole input plane, and takes no share until its first few prompt calls, so it may vary
-near-tie tokens between runs.
+`--expert-prefill-cpu-share auto|0..1` (off by default; Qwen3.8-Flash-Next, Qwen4-35B-A3B, Mistral 5
+and DeepSeek-V4.1, GGUF host experts with staged misses) gives a single-chunk prompt's wide call a
+share of *every* missing expert to the CPU, not only the few-pair ones: a prompt chunk routes
+enough pairs per expert that the matrix kernel's arithmetic no longer matches the CPU's vector
+products, so under this option the prompt's last bits may differ from a share-off run. A fixed
+share (for example `0.25`) picks the same experts every run and stays reproducible; `auto` fits the
+split to the prompt calls' own copy and CPU product times -- the CPU product phases only, leaving
+out the copies' waits and the GPU rounds' host enqueue -- prices the busy token windows a candidate
+split actually copies rather than the whole input plane, and takes no share until its first few
+prompt calls, so it may vary near-tie tokens between runs. Mistral 5 and DeepSeek-V4.1 take the
+same share through the shared expert delivery (`core/expert_delivery`): their CPU products for a
+window's pairs join the family's own fixed-point merge, DeepSeek-V4.1's 2^-32 sums and Mistral 5's
+BF16 rows alike.
 
 The call's tokens run through the CPU in windows of 64 (`MissOptions::cpu_window`, 16..4096): each
 window's BF16 activations cross the bus on a stream of their own beside the rank's expert copy

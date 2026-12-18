@@ -4,6 +4,8 @@
 #include "core/expert_route_bias.h"
 #include "core/expert_tier.h"
 
+#include <ninfer/engine_options.h>
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -49,6 +51,14 @@ struct ExpertDeliveryLayer {
 };
 class CpuSpinPool;
 
+// The CPU product phases of one prompt-width window (ExpertCpuProducts::compute_window),
+// microseconds each: the activation's quantization, the gate and up rows, the middle and the down
+// rows. The planner's CPU line takes their sum and nothing else -- no copy wait, no GPU round's
+// host enqueue -- so a fitted split never charges a stall to the CPU.
+struct ExpertCpuPhases {
+    double quantize = 0, gate_up = 0, middle = 0, down = 0;
+};
+
 // A family's CPU products of the routed experts a call leaves to the CPU: computed from the
 // experts' stored bytes in host memory for the call's inputs that begin() copied to the host, into
 // the products the family's second stage adds after await(). They reproduce the GPU's products bit
@@ -86,7 +96,12 @@ public:
         // The bytes of the product buffer the pairs used, from its start (at most
         // ExpertCpuOptions::product_bytes): only those reach the device.
         std::size_t bytes   = 0;
-        double microseconds = 0; // the products' time
+        double microseconds = 0; // the products' time: the phases only, never a copy wait
+        // compute_window() only: the phases' split, the window's job count and the widest expert's
+        // pairs in it (the delivery takes the call's max and the sums for its debug line).
+        ExpertCpuPhases phases;
+        std::uint32_t jobs   = 0;
+        int widest           = 0;
     };
 
     // Writes the products of the pairs routed to work.experts. Runs on the delivery's service
@@ -118,6 +133,29 @@ struct ExpertCpuOptions {
     // holds the call's compacted products: product_bytes must cover the share's pairs x the
     // product width x 4.
     std::uint32_t prompt_window = 0;
+    // Prompt width, required with prompt_window: the routed experts a token takes (a call's
+    // tokens are pairs / prompt_top_k) and the bytes of one compacted product row -- one pair's
+    // product, the width compute_window() writes per scatter row.
+    std::uint32_t prompt_top_k = 0, prompt_row_bytes = 0;
+    // The bytes per token of each CPU input, parallel to the inputs begin() receives: a window's
+    // D2H copies the [token_begin, token_end) slice of every input into the window plane, the
+    // inputs back to back at the cumulative strides. At most three (ExpertCpuOptions' inputs).
+    std::vector<std::uint32_t> prompt_input_stride;
+    // A call of more tokens than this takes the window path; the family's whole-call limit, the
+    // most tokens its compute() serves. At most prompt_over_tokens the call's misses take the
+    // decode split and compute() above.
+    std::uint32_t prompt_over_tokens = 0;
+    // The share of a prompt-width call's missing experts the CPU computes, in place of the decode
+    // split above: a fixed share applies from the first call, `prompt_balance` instead the split
+    // ExpertSplit::cpu_count_prompt fits to the earlier prompt calls' own copies and product
+    // times (none until the fit has seen enough of them). Unset and not balancing: no prompt
+    // share, however wide the call.
+    std::optional<double> prompt_share;
+    bool prompt_balance = false;
+    // Receives the prompt share's per-call debug line (pairs, experts, jobs, windows, widest
+    // expert, bytes avoided, D2H/H2D, CPU and wall ms, the four phases, the rounds' host enqueue).
+    // Empty: no line.
+    DiagnosticObserver diagnostic;
 };
 
 struct ExpertDeliveryOptions {
@@ -165,6 +203,9 @@ struct ExpertDeliveryStats {
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;
     // Missing experts and their pairs the CPU computed.
     std::uint64_t cpu_experts = 0, cpu_pairs = 0;
+    // Prompt-width share: the window inputs' bytes copied to the host and the compacted products'
+    // bytes copied back.
+    std::uint64_t prompt_d2h_bytes = 0, prompt_h2d_bytes = 0;
     // Misses found already present in a layer bank (a prefetched layer, a repeated wide call).
     std::uint64_t bank_reuses = 0, prefetched_layers = 0;
     // Misses that entered a slot of a lent bank, and experts that left one (for another miss, or
@@ -187,6 +228,8 @@ struct ExpertDeliveryStats {
     now.admissions -= start.admissions;
     now.cpu_experts -= start.cpu_experts;
     now.cpu_pairs -= start.cpu_pairs;
+    now.prompt_d2h_bytes -= start.prompt_d2h_bytes;
+    now.prompt_h2d_bytes -= start.prompt_h2d_bytes;
     now.bank_reuses -= start.bank_reuses;
     now.prefetched_layers -= start.prefetched_layers;
     now.lent_admissions -= start.lent_admissions;
@@ -210,6 +253,8 @@ struct ExpertDeliveryStats {
     a.admissions += b.admissions;
     a.cpu_experts += b.cpu_experts;
     a.cpu_pairs += b.cpu_pairs;
+    a.prompt_d2h_bytes += b.prompt_d2h_bytes;
+    a.prompt_h2d_bytes += b.prompt_h2d_bytes;
     a.bank_reuses += b.bank_reuses;
     a.prefetched_layers += b.prefetched_layers;
     a.lent_admissions += b.lent_admissions;
@@ -277,6 +322,16 @@ public:
         // valid when *cpu is nonzero.
         const void* products = nullptr;
         const std::int32_t* cpu = nullptr;
+        // With a CPU share, after await(): per pair, the expert the GPU's stage computes -- the
+        // cached pair's or the missing pair's the CPU does not take -- -1 for the CPU's pairs and
+        // for the others. Null: the call took no CPU share. A wide call's stage runs these instead
+        // of its ids, so the CPU's pairs cross no bus twice.
+        const std::int32_t* run_ids = nullptr;
+        // With a prompt-window share (ExpertCpuOptions::prompt_window), after await(): the
+        // compacted products' scatter -- product row i of Call::products is the product of the
+        // call's pair scatter[i] -- and its row count on the device. Null: no window share.
+        const std::int32_t* scatter      = nullptr;
+        const std::int32_t* scatter_rows = nullptr;
     };
     struct Input {
         const void* data = nullptr;
