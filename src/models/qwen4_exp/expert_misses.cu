@@ -835,6 +835,21 @@ struct ExpertMisses::Impl {
         return pool != nullptr;
     }
 
+    // The four pool phases of one compute_cpu call, microseconds: the shared quantization and the
+    // per-expert setup, the gate and up rows, the SwiGLU and middle quantization, and the down
+    // rows, plus the wall the calling thread spent in `side` (the GPU rounds' host enqueue, which
+    // the gate and up phase overlaps its work with). The prompt share's debug line names them: a
+    // call far from its experts' pairs is either blocked in the round enqueue or waiting on a
+    // straggler worker, and only the split tells which. The planner's line stays the same total.
+    struct CpuPhases {
+        double quantize = 0;
+        double gate_up  = 0;
+        double swiglu   = 0;
+        double down     = 0;
+        // The wall `side` took on the calling thread, inside the gate and up phase.
+        double side = 0;
+    };
+
     // The CPU's share of a request in four pool phases of about three tasks per thread: the
     // request's tokens quantized once for the gate (and up) format, every expert's gate and up rows
     // (while the calling thread runs `side`, the request's copies), the BF16 middle quantized for
@@ -843,18 +858,20 @@ struct ExpertMisses::Impl {
     // the request's CPU experts (their tokens index `input`, the BF16 plane of at least `capacity`
     // tokens, or one window of it); each expert's own activation holds its own rows and grows to the
     // widest fan-in its slot serves, and `first` the running product row the compacted products
-    // append at (its pair ids at product_pairs). Returns the microseconds the phases took, `side`
-    // left out. `pin`: the service thread takes the pool's first core; a wide call's thread, which
+    // append at (its pair ids at product_pairs). Returns the microseconds its phases took, the
+    // second one including the `side` wall it overlaps (the phases split is in `phases`, for the
+    // debug line). `pin`: the service thread takes the pool's first core; a wide call's thread, which
     // drives the GPU, stays where it runs.
     template <class Side>
     double compute_cpu(const MissLayer& layer, Rank& rank, std::span<CpuExpert> jobs,
                        const std::uint16_t* input, int capacity, std::int32_t& first, Side&& side,
-                       bool pin) {
+                       bool pin, CpuPhases* phases = nullptr) {
         using Clock                   = std::chrono::steady_clock;
         const auto started            = Clock::now();
         const auto* m                 = input;
         auto* products                = static_cast<float*>(rank.products->data());
         auto* product_pairs           = static_cast<std::int32_t*>(rank.product_pairs->data());
+        double side_us                = 0;
         const auto& gate_p            = layer.projections[0];
         const auto& up_p              = layer.projections[1];
         const auto& down_p            = layer.projections[2];
@@ -934,8 +951,7 @@ struct ExpertMisses::Impl {
             first += n;
         }
         const auto quantized = Clock::now();
-        parts.clear();
-        for (const auto& job : jobs) {
+        parts.clear();        for (const auto& job : jobs) {
             const double cost = ExpertSplit::cpu_work(1.0, int(job.tokens.size()));
             parts.push_back({width, cost});
             parts.push_back({width, cost});
@@ -955,10 +971,19 @@ struct ExpertMisses::Impl {
                 ops::gguf_cpu_rows(w, x, task.begin, task.end, (is_up ? job.up : job.gate).data(),
                                    width, backend);
             },
-            side, pin);
+            [&] {
+                // The GPU rounds' host enqueue runs here, on this thread, while the workers run the
+                // gate and up rows: its wall is charged to `side`, not to the CPU's products.
+                const auto began = Clock::now();
+                side();
+                side_us += std::chrono::duration<double, std::micro>(Clock::now() - began).count();
+            },
+            pin);
         const double rows_us =
             std::chrono::duration<double, std::micro>(pool->finished() - quantized).count();
         const auto middle = Clock::now();
+        // The SwiGLU and middle quantization phase, whose wall the split below names too.
+        double swiglu_us = 0;
         // The middle in BF16, as the GPU's up kernel stores it before quantizing it.
         pieces.clear();
         for (std::uint32_t i = 0; i < jobs.size(); ++i) {
@@ -984,6 +1009,8 @@ struct ExpertMisses::Impl {
                 job.middle.quantize_bf16(piece.token, job.middle_bf16.data() + at, 0, width / 32);
             },
             [] {}, pin);
+        swiglu_us = std::chrono::duration<double, std::micro>(Clock::now() - middle).count();
+        const auto downs = Clock::now();
         parts.clear();
         for (const auto& job : jobs) {
             parts.push_back({hidden, ExpertSplit::cpu_work(1.0, int(job.tokens.size()))});
@@ -1011,6 +1038,16 @@ struct ExpertMisses::Impl {
         *static_cast<std::int32_t*>(rank.product_count->data()) = first;
 
         const auto done = Clock::now();
+        if (phases != nullptr) {
+            const auto microseconds = [](auto from, auto to) {
+                return std::chrono::duration<double, std::micro>(to - from).count();
+            };
+            phases->quantize += microseconds(started, quantized);
+            phases->gate_up += microseconds(quantized, middle);
+            phases->swiglu += swiglu_us;
+            phases->down += microseconds(downs, done);
+            phases->side += side_us;
+        }
         return std::chrono::duration<double, std::micro>(quantized - started).count() + rows_us +
                std::chrono::duration<double, std::micro>(done - middle).count();
     }
@@ -1159,6 +1196,8 @@ struct ExpertMisses::Impl {
         double cpu_microseconds  = 0;
         double wall_microseconds = 0;
         std::size_t busy_windows = 0;
+        int widest_expert        = 0;
+        CpuPhases phases;
     };
 
     // The CPU's share of a prompt-wide call (stage_wide): the call's tokens in windows of
@@ -1185,6 +1224,8 @@ struct ExpertMisses::Impl {
         auto* planes                  = static_cast<std::byte*>(rank.host_pw->data());
         std::int32_t first = 0;
         double cpu_us      = 0;
+        int widest         = 0;
+        CpuPhases phases;
         rank.prompt_d2h = 0, rank.prompt_h2d = 0;
         // The parity of the plane the next window copies into, and of the one to compute: one
         // copy and one plane per window, so they stay in step whatever the windows take.
@@ -1234,6 +1275,7 @@ struct ExpertMisses::Impl {
                                                    std::int32_t(w0));
                 const auto to   = std::lower_bound(from, job.tokens.end(), std::int32_t(w1));
                 if (from == to) { continue; }
+                widest = std::max(widest, int(to - from));
                 if (active == pw_jobs.size()) { pw_jobs.emplace_back(); }
                 CpuExpert& window_job = pw_jobs[active++];
                 window_job.expert    = job.expert;
@@ -1254,7 +1296,7 @@ struct ExpertMisses::Impl {
                 cpu_us += compute_cpu(layer, rank, std::span<CpuExpert>(pw_jobs.data(), active),
                                       reinterpret_cast<const std::uint16_t*>(
                                           planes + std::size_t(ready) * plane_bytes),
-                                      int(win), first, side, false);
+                                      int(win), first, side, false, &phases);
             }
             ready ^= 1U;
         }
@@ -1262,7 +1304,8 @@ struct ExpertMisses::Impl {
         rank.prompt_h2d = std::uint64_t(first) * hidden * 4;
         const auto done = Clock::now();
         return {cpu_us,
-                std::chrono::duration<double, std::micro>(done - started).count(), busy};
+                std::chrono::duration<double, std::micro>(done - started).count(), busy, widest,
+                phases};
     }
 
     static double expert_megabytes(const MissLayer& layer) {
@@ -1980,12 +2023,16 @@ struct ExpertMisses::Impl {
             double cpu_microseconds  = 0;
             double wall_microseconds = 0;
             std::size_t busy_windows = 0;
+            int widest_expert        = 0;
+            CpuPhases phases;
             if (prompt) {
                 const PromptTiming timing =
                     compute_prompt_windows(layer, rank, tokens, rank.wide_input, issue);
                 cpu_microseconds  = timing.cpu_microseconds;
                 wall_microseconds = timing.wall_microseconds;
                 busy_windows      = timing.busy_windows;
+                widest_expert     = timing.widest_expert;
+                phases            = timing.phases;
             } else {
                 cpu_microseconds  = compute(layer, rank, tokens, issue, false);
                 wall_microseconds = cpu_microseconds;
@@ -2001,13 +2048,17 @@ struct ExpertMisses::Impl {
                     ninfer::runtime::publish_diagnostic(
                         options.diagnostic, DiagnosticLevel::Debug,
                         "qwen4_exp: prompt layer %zu, %u tokens: the CPU computes %zu of %zu "
-                        "missing experts (%d pairs, %zu window%s of %u), %.1f MiB of expert copies "
-                        "avoided for %.1f MiB D2H and %.1f MiB H2D in %.1f ms CPU (%.1f ms wall)",
+                        "missing experts (%d pairs, %zu window%s of %u, widest expert %d pairs), "
+                        "%.1f MiB of expert copies avoided for %.1f MiB D2H and %.1f MiB H2D in "
+                        "%.1f ms CPU (%.1f ms wall): quantize %.1f, gate and up %.1f (rounds' host "
+                        "enqueue %.1f of it), middle %.1f, down %.1f ms",
                         index, tokens, cpu_count, order.size(), cpu_pairs, busy_windows,
-                        busy_windows == 1 ? "" : "s", prefill_window,
+                        busy_windows == 1 ? "" : "s", prefill_window, widest_expert,
                         double(cpu_count) * double(staged_size(layer)) / 1048576.0,
                         double(rank.prompt_d2h) / 1048576.0, double(rank.prompt_h2d) / 1048576.0,
-                        cpu_microseconds / 1000.0, wall_microseconds / 1000.0);
+                        cpu_microseconds / 1000.0, wall_microseconds / 1000.0,
+                        phases.quantize / 1000.0, phases.gate_up / 1000.0, phases.side / 1000.0,
+                        phases.swiglu / 1000.0, phases.down / 1000.0);
                 }
             } else if (options.cpu_balance) {
                 rank.wide_split.computed(work, cpu_microseconds);

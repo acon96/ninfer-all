@@ -301,8 +301,45 @@ Findings:
       keep the 64-token window, record that here, and do not restructure on this hypothesis.
       Verified in tree: the window bounds and their expert-major D2H accounting are tested with
       `ninfer_expert_split_test` (compile-time bound assertions, the one-plane and two-plane
-      accounts), and `expert_misses.cu` compiles through the host CUDA shim with -Werror. The probe's
-      measured effect awaits the operator's rig.
+      accounts), and `expert_misses.cu` compiles through the host CUDA shim with -Werror.
+      Measured on the operator's rig (build cd36c72e5, `NINFER_PREFILL_CPU_WINDOW=4096`, the same
+      7,072-token request; the host is one NUMA node, a 32-core 3rd-gen EPYC, pool 56 pinned
+      threads). The shape arrived: every layer read `1 window of 4096`, D2H was one 20.0 MiB plane
+      and wall less CPU fell to 0.1-1.4 ms. The split did NOT: 31 of 45 layers at 4096 tokens ran
+      4.1-10.5 ms of CPU for 227-976 pairs (~9-11 us a pair, against the 64-token window's 32.6),
+      while 14 of them ran 48-130 ms for 590-1285 pairs (~82-130 us a pair, against the same
+      layers' 25-45 ms with 64-token windows). The mean over the 4096-token layers is ~33 ms, the
+      64-token run's 31.8 ms: the common case got 3-4x cheaper and a third of the layers 2-3x
+      dearer. The later chunks of the same request improved (2304 tokens: 7-9 ms typical, one
+      101.3 ms layer; 665 tokens: 5-8 ms, no slow layer). End to end the request was slightly
+      worse than the default window: 1.09k tokens/s prefill and 6.5 s to first token against
+      1.15-1.16k and 6.2 s.
+      The slow and fast layers are not separated by pairs (13: 877 pairs 113.3 ms; 19: 876 pairs
+      10.0 ms), by pairs per expert, by the experts taken or the missing count, and the slow set
+      shifts between chunks. With one window there is nothing left to overlap, so wall is CPU plus
+      about 1 ms: the extra time is inside the four pool phases, not in a copy wait. Two candidate
+      mechanisms remain -- the GPU rounds' host enqueue, which runs on the calling thread *inside*
+      the gate and up phase and blocks there when the copy queue is full (largest in the widest
+      chunk, where the GPU has the most work queued and where the only slow layer of the 2304-token
+      chunk and 14 of 45 of the 4096-token chunk sit), and per-job matrix cost at a hot expert's
+      fan-in. The repo's rows benchmark (`ninfer_gguf_cpu_rows_bench`, 1-8 tokens) does not reach
+      either; a host build with a real CPU does.
+      Do not make the wide window the default on this evidence.
+
+- [ ] H3. Name the phase a prompt CPU call spends its time in (in tree 2026-12-18). The prompt
+      debug line now carries `widest expert N pairs` and the four phases -- `quantize`, `gate and
+      up` (with the rounds' host enqueue named inside it), `middle`, `down` -- so one run of the
+      same command says which mechanism the slow layers are in: a large `rounds' host enqueue` is
+      the copy queue backing up on the calling thread (the fix is to issue the rounds before the
+      CPU call, not to widen or narrow windows); time spread evenly over the phases with a large
+      `widest expert` is per-job matrix cost at a hot expert's fan-in (the fix bounds a job's rows
+      and re-reads weights a few times per hot expert); time in `quantize` with a large token count
+      is the shared plane's quantization, which is per distinct token and does not care about the
+      window. Also on the same rig and unrelated to the window: `--expert-cpu-threads 28` or `32`
+      against 56 on this 32-core host, since `cpu_spin_pool.h` measured that one thread per
+      physical core saturates the weight reads and more threads throttled the process.
+      Recorded in the debug line only; nothing but the line changed, and the planner still receives
+      the same total. Verified: `expert_misses.cu` compiles through the host shim with -Werror.
 
 ---
 
