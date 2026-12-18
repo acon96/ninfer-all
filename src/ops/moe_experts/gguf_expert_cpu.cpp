@@ -5,8 +5,10 @@
 #include "ops/moe_experts/gguf_cpu_tables.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -620,6 +622,38 @@ bool gguf_cpu_backend_avx2(GgufCpuBackend backend) noexcept {
     const GgufCpuBackend selected = gguf_cpu_backend_selected(backend);
     return selected == GgufCpuBackend::Avx2 || selected == GgufCpuBackend::AvxVnni ||
            selected == GgufCpuBackend::Avx512Vnni;
+}
+
+namespace {
+// The vector rows' width in force, 0 until resolved. Two threads resolving at once compute the same
+// value, so the race is benign; the setter is for a benchmark or test that sweeps the widths.
+std::atomic<int> vector_tokens{0};
+
+int clamp_vector_tokens(int tokens) noexcept {
+    return tokens < 1 ? 1 : tokens > kGgufCpuVectorTileTokens ? kGgufCpuVectorTileTokens : tokens;
+}
+
+int resolve_vector_tokens() noexcept {
+    const char* requested = std::getenv("NINFER_GGUF_CPU_VECTOR_TOKENS");
+    if (requested == nullptr || requested[0] == '\0') { return kGgufCpuVectorTokens; }
+    char* end          = nullptr;
+    const long asked   = std::strtol(requested, &end, 10);
+    if (end == requested || asked <= 0) { return kGgufCpuVectorTokens; } // not a number: the default
+    return clamp_vector_tokens(int(asked));
+}
+} // namespace
+
+int gguf_cpu_vector_tokens() noexcept {
+    int tokens = vector_tokens.load(std::memory_order_relaxed);
+    if (tokens == 0) {
+        tokens = resolve_vector_tokens();
+        vector_tokens.store(tokens, std::memory_order_relaxed);
+    }
+    return tokens;
+}
+
+void gguf_cpu_set_vector_tokens(int tokens) noexcept {
+    vector_tokens.store(clamp_vector_tokens(tokens), std::memory_order_relaxed);
 }
 
 GgufCpuBackend gguf_cpu_rows_backend(QType format, GgufCpuBackend backend) noexcept {

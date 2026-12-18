@@ -77,12 +77,20 @@ FP32 partial:
 `ninfer_gguf_cpu_rows_bench` times the host CPU's GGUF expert rows (`ops::gguf_cpu_rows`, the CPU
 share of host or disk experts' misses) on random stored blocks in a working set far larger than the
 caches, read in row order by one thread or by several that split the rows. It reports rows a
-second, stored bytes a second and nanoseconds a row for each format, token count and thread count;
-`test_gguf_expert_cpu` checks the products:
+second, stored bytes a second, nanoseconds a row and nanoseconds a row-token for each format, token
+count, vector width and thread count, with the rows each call took: the vector rows cover an
+activation of the width in force (`--vector-tokens`, `NINFER_GGUF_CPU_VECTOR_TOKENS` at run time) and
+the scalar ones run past it, an order of magnitude more a token, so the row-token column jumps where
+a width ends. Sweeping `--tokens` over `--vector-tokens` shows what a wider vector tile buys, and
+whether it costs anything at the widths a call does not use; `test_gguf_expert_cpu` checks the
+products, including that splitting a matrix's tokens into blocks of the width gives the same bits as
+one call over all of them:
 
 ```bash
 ./build/bench/ninfer_benches ninfer_gguf_cpu_rows_bench --formats IQ3_S,IQ1_M,Q2_0 --tokens 1,2,8 --threads 1,16
 ./build/bench/ninfer_benches ninfer_gguf_cpu_rows_bench --formats IQ4_NL,Q2_0 --k 640 --backend scalar
+./build/bench/ninfer_benches ninfer_gguf_cpu_rows_bench --formats Q5_K,Q3_K,IQ4_NL --k 2560 \
+  --tokens 1,8,16,17,32,48,64 --vector-tokens 16,32,64 --threads 1,32
 ```
 
 `ninfer_gguf_linear_bench` times dense GGUF products through the public Linear and LinearSwiGLU Ops

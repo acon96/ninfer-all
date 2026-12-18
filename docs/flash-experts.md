@@ -406,10 +406,14 @@ weight traffic: at 64 tokens a window, an expert with six pairs reads its weight
 `NINFER_PREFILL_CPU_WINDOW` forces another width (16..4096 tokens, an A/B route for diagnosis rather
 than a serving mode) -- one as wide as the prompt chunk reads each expert's weights for the whole
 call at once instead of once per window. Inside a window an expert's tokens are cut into blocks of
-the width the CPU's vector rows cover in one weight pass (16): past it the rows are the scalar ones,
-measured fifty times slower a token, so a hot expert pays one weight read per block of its 16 tokens.
-The prompt debug line names the window and job counts with the pairs and the widest expert's fan-in,
-so `1 window` is the wide shape and 64 is the default.
+the width the CPU's vector rows cover in one weight pass (16 by default): past it the rows are the
+scalar ones, measured fifty times slower a token, so a hot expert pays one weight read per block of
+that width. `NINFER_GGUF_CPU_VECTOR_TOKENS` moves that width (1..64, the compiled tile), which bounds
+the block size and every family's CPU products alike, so one build A/Bs the widths; the rows
+benchmark's `--vector-tokens` sweep measures them, and widths past 16 are qualified for the formats
+`test_gguf_expert_cpu` names -- Q3_K's rows are not, which is why 16 is the default. The prompt debug
+line names the window and job counts with the pairs and the widest expert's fan-in, so `1 window` is
+the wide shape and 64 is the default.
 
 This is a short-chunk feature. The CPU's experts cross no bus as *weights*, but their activations
 (D2H) and products (H2D) do, and the planner's byte ceiling skips any split whose saved expert

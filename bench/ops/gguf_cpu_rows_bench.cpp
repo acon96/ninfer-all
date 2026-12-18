@@ -1,12 +1,15 @@
 // Throughput of the GGUF CPU expert rows (ops::gguf_cpu_rows) on this host: random stored blocks of
 // each format in a working set far larger than the caches, read once per pass in row order by one
-// thread or by several that split the rows, for one to eight tokens. Reports rows a second, the
-// stored bytes read a second and nanoseconds a row; the products themselves are checked by
-// test_gguf_expert_cpu and test_moe_experts_gguf.
+// thread or by several that split the rows, for any token count and any vector width. Reports rows a
+// second, the stored bytes read a second, nanoseconds a row and nanoseconds a row-token, and which
+// rows a call took (the vector rows up to the width in force, the scalar ones past it -- the scalar
+// rows cost an order of magnitude more a token, so the ns/row-token column jumps where the width
+// ends). Sweeping --tokens across --vector-tokens shows what a wider vector tile would buy: the
+// products themselves are checked by test_gguf_expert_cpu and test_moe_experts_gguf.
 //
 // usage: ninfer_benches ninfer_gguf_cpu_rows_bench [--formats IQ3_S,Q4_0,...] [--k 2560]
-//        [--tokens 1,2,4,8] [--threads 1,8] [--megabytes 1024] [--seconds 2]
-//        [--backend automatic|scalar|avx2|avx-vnni|avx512-vnni]
+//        [--tokens 1,2,4,8] [--vector-tokens 16,32,64] [--threads 1,8] [--megabytes 1024]
+//        [--seconds 2] [--backend automatic|scalar|avx2|avx-vnni|avx512-vnni]
 #include "core/qtype.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
@@ -111,13 +114,52 @@ GgufCpuBackend parse_backend(const std::string& name) {
     throw std::invalid_argument("unknown backend " + name);
 }
 
+// Rows a second: `threads` workers each take a fixed range of the working set's rows and run them
+// against `activation` in chunks until `seconds` pass, and the rows they finished divide the wall.
+// The width the rows take is the one in force when this runs (gguf_cpu_set_vector_tokens).
+double rows_per_second(const GgufCpuMatrix& w, const GgufCpuActivation& activation, std::size_t rows,
+                       std::int64_t row_bytes, int tokens, int threads, GgufCpuBackend backend,
+                       double seconds) {
+    constexpr int kChunk = 64;
+    std::vector<std::vector<float>> outputs(std::size_t(threads),
+                                           std::vector<float>(std::size_t(tokens) * kChunk));
+    std::atomic<bool> stop{false};
+    std::vector<std::uint64_t> done(std::size_t(threads), 0);
+    std::vector<std::thread> workers;
+    const auto started = std::chrono::steady_clock::now();
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&, t] {
+            const std::size_t begin = rows * t / threads, end = rows * (t + 1) / threads;
+            std::uint64_t count = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                for (std::size_t r = begin; r < end && !stop.load(std::memory_order_relaxed); r += kChunk) {
+                    const int n = int(std::min(end - r, std::size_t(kChunk)));
+                    const GgufCpuMatrix piece{w.format, w.data + r * std::size_t(row_bytes), row_bytes, n,
+                                              w.k};
+                    gguf_cpu_rows(piece, activation, 0, n, outputs[t].data(), std::size_t(kChunk), backend);
+                    count += std::uint64_t(n);
+                }
+            }
+            done[std::size_t(t)] = count;
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+    stop.store(true);
+    for (auto& worker : workers) { worker.join(); }
+    const double elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    std::uint64_t total = 0;
+    for (const auto count : done) { total += count; }
+    return double(total) / elapsed;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         std::vector<std::string> formats = {"Q4_0", "Q4_K", "Q6_K", "IQ4_NL", "IQ4_XS", "IQ3_S",
                                             "IQ3_XXS", "IQ2_S", "IQ1_M", "IQ2_XXS"};
-        std::vector<int> tokens_list = {1, 2, 4, 8}, threads_list = {1};
+        std::vector<int> tokens_list = {1, 2, 4, 8}, threads_list = {1}, width_list;
         int k = 2560;
         double megabytes = 1024, seconds = 2;
         std::string backend_name = "automatic";
@@ -130,6 +172,7 @@ int main(int argc, char** argv) {
             if (arg == "--formats") { formats = split(value()); }
             else if (arg == "--tokens") { tokens_list = split_ints(value()); }
             else if (arg == "--threads") { threads_list = split_ints(value()); }
+            else if (arg == "--vector-tokens") { width_list = split_ints(value()); }
             else if (arg == "--k") { k = std::stoi(value()); }
             else if (arg == "--megabytes") { megabytes = std::stod(value()); }
             else if (arg == "--seconds") { seconds = std::stod(value()); }
@@ -140,10 +183,15 @@ int main(int argc, char** argv) {
         if (!gguf_cpu_backend_available(backend)) {
             throw std::invalid_argument("this CPU or build has no " + backend_name + " backend");
         }
+        // Each width is the run-time width in force while its rows are timed; the sweep puts the
+        // width back afterwards, as the process may run another benchmark next.
+        const int default_width = gguf_cpu_vector_tokens();
+        if (width_list.empty()) { width_list = {default_width}; }
+        std::ranges::sort(width_list);
         std::cout << "backend " << gguf_cpu_backend_name(backend) << ", k " << k << ", working set "
                   << megabytes << " MB\n";
-        std::printf("%-8s %6s %7s %12s %10s %9s\n", "format", "tokens", "threads", "rows/s", "GB/s",
-                    "ns/row");
+        std::printf("%-8s %6s %6s %7s %7s %12s %10s %9s %11s\n", "format", "tokens", "width",
+                    "threads", "route", "rows/s", "GB/s", "ns/row", "ns/row.tok");
         std::mt19937 rng(20261104);
         for (const auto& name : formats) {
             const Format* format = nullptr;
@@ -178,48 +226,24 @@ int main(int argc, char** argv) {
                 }
                 GgufCpuActivation activation(tokens, k);
                 activation.prepare_bf16(format->type, x.data(), std::size_t(k), tokens);
-                for (const int threads : threads_list) {
-                    // Each thread owns rows [rows t / n, rows (t + 1) / n) and writes its own outputs.
-                    constexpr int kChunk = 64;
-                    std::vector<std::vector<float>> outputs(
-                        std::size_t(threads), std::vector<float>(std::size_t(tokens) * kChunk));
-                    std::atomic<bool> stop{false};
-                    std::vector<std::uint64_t> done(std::size_t(threads), 0);
-                    std::vector<std::thread> workers;
-                    const auto started = std::chrono::steady_clock::now();
-                    for (int t = 0; t < threads; ++t) {
-                        workers.emplace_back([&, t] {
-                            const std::size_t begin = rows * t / threads, end = rows * (t + 1) / threads;
-                            std::uint64_t count = 0;
-                            while (!stop.load(std::memory_order_relaxed)) {
-                                for (std::size_t r = begin; r < end && !stop.load(std::memory_order_relaxed);
-                                     r += kChunk) {
-                                    const int n = int(std::min(end - r, std::size_t(kChunk)));
-                                    const GgufCpuMatrix piece{w.format, w.data + r * std::size_t(row_bytes),
-                                                              row_bytes, n, k};
-                                    gguf_cpu_rows(piece, activation, 0, n, outputs[t].data(),
-                                                  std::size_t(kChunk), backend);
-                                    count += std::uint64_t(n);
-                                }
-                            }
-                            done[std::size_t(t)] = count;
-                        });
+                for (const int width : width_list) {
+                    gguf_cpu_set_vector_tokens(width);
+                    for (const int threads : threads_list) {
+                        const double rate =
+                            rows_per_second(w, activation, rows, row_bytes, tokens, threads, backend,
+                                            seconds);
+                        // ns/row.tok is the column to read across a --tokens sweep: it is flat while
+                        // the weights amortize and jumps where a call leaves the vector rows.
+                        std::printf("%-8s %6d %6d %7d %7s %12.0f %10.2f %9.1f %11.1f\n", name.c_str(),
+                                    tokens, width, threads, tokens <= width ? "vector" : "scalar", rate,
+                                    rate * double(row_bytes) / 1e9, 1e9 * double(threads) / rate,
+                                    1e9 * double(threads) / rate / double(tokens));
+                        std::fflush(stdout);
                     }
-                    std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
-                    stop.store(true);
-                    for (auto& worker : workers) { worker.join(); }
-                    const double elapsed =
-                        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-                    std::uint64_t total = 0;
-                    for (const auto count : done) { total += count; }
-                    const double rows_per_second = double(total) / elapsed;
-                    std::printf("%-8s %6d %7d %12.0f %10.2f %9.1f\n", name.c_str(), tokens, threads,
-                                rows_per_second, rows_per_second * double(row_bytes) / 1e9,
-                                1e9 * double(threads) / rows_per_second);
-                    std::fflush(stdout);
                 }
             }
         }
+        gguf_cpu_set_vector_tokens(default_width);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "gguf_cpu_rows_bench: " << error.what() << '\n';

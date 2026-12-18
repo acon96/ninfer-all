@@ -533,6 +533,15 @@ struct ExpertMisses::Impl {
                 }
             }
         }
+        // The CPU rows' width, when the environment moves it off the default: it bounds both the
+        // prompt share's job blocks and every family's CPU products, so one build can A/B the widths.
+        if (const int width = ops::gguf_cpu_vector_tokens(); width != ops::kGgufCpuVectorTokens) {
+            ninfer::runtime::publish_diagnostic(
+                options.diagnostic, DiagnosticLevel::Debug,
+                "expert misses: NINFER_GGUF_CPU_VECTOR_TOKENS runs the CPU expert rows at %d tokens "
+                "a job (default %d, compiled tile %d)",
+                width, ops::kGgufCpuVectorTokens, ops::kGgufCpuVectorTileTokens);
+        }
         // The prompt share's cap on a call's compacted product rows.
         if (prefill_cpu) {
             prefill_pairs = std::min(
@@ -1213,7 +1222,8 @@ struct ExpertMisses::Impl {
     // activation buffers are kept in `pw_jobs` across windows and calls, and each expert's own
     // activation holds its own rows. A window as wide as the call is the expert-major shape: each
     // expert's tokens cross the bus once and its weights are read once per block of
-    // kGgufCpuVectorTokens of them (see NINFER_PREFILL_CPU_WINDOW). Returns the CPU product
+    // kGgufCpuVectorTokens of them (see NINFER_PREFILL_CPU_WINDOW). The block width is the run-time
+    // ops::gguf_cpu_vector_tokens() (NINFER_GGUF_CPU_VECTOR_TOKENS). Returns the CPU product
     // phases' microseconds (the planner's CPU time), the whole wall time and the busy window count;
     // `issue` (the GPU's rounds) runs during the first window's products.
     template <class Side>
@@ -1234,6 +1244,7 @@ struct ExpertMisses::Impl {
         // The parity of the plane the next window copies into, and of the one to compute: one
         // copy and one plane per window, so they stay in step whatever the windows take.
         std::uint32_t fill = 0, ready = 0;
+        const int vector_tokens = ops::gguf_cpu_vector_tokens();
         const auto copy_window = [&](std::uint32_t w0) {
             const std::uint32_t w1 = std::min(tokens, w0 + win);
             CUDA_CHECK(cudaMemcpyAsync(planes + std::size_t(fill) * plane_bytes,
@@ -1280,14 +1291,13 @@ struct ExpertMisses::Impl {
                 const auto to   = std::lower_bound(from, job.tokens.end(), std::int32_t(w1));
                 if (from == to) { continue; }
                 widest = std::max(widest, int(to - from));
-                // The vector rows compute an activation of at most kGgufCpuVectorTokens tokens in
-                // one weight pass and take the scalar rows past it, an order of magnitude slower a
-                // pair (measured on the rig: a hot expert's pairs cost 10x the others once its
-                // block passed 16 tokens). A wide window's hot expert is therefore cut into blocks
-                // of that width: its weights are read once per block, which is what the rows are
-                // built to amortize over.
+                // The vector rows compute an activation of at most the width in force in one weight
+                // pass and take the scalar rows past it, an order of magnitude slower a token
+                // (measured 45x a token at the Flash-Next gate on AVX2). A hot expert's range is
+                // therefore cut into blocks of that width: its weights are read once per block,
+                // which is what the rows are built to amortize over.
                 for (auto at = from; at != to;) {
-                    const auto stop = std::min(at + ops::kGgufCpuVectorTokens, to);
+                    const auto stop = std::min(at + vector_tokens, to);
                     if (active == pw_jobs.size()) { pw_jobs.emplace_back(); }
                     CpuExpert& window_job = pw_jobs[active++];
                     window_job.expert = job.expert;
