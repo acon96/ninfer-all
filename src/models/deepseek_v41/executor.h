@@ -109,6 +109,13 @@ struct ExecutorOptions {
     // bus times. CPU threads: 0 for one per physical core.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads = 0;
+    // The share 0..1 of a prompt call's wide call's missing experts the CPU computes in the
+    // delivery's token windows (--expert-prefill-cpu-share). Unset and not balancing: off. A
+    // fitted split takes no share until the fit has seen enough prompt calls.
+    std::optional<float> expert_prefill_cpu_share;
+    bool expert_prefill_cpu_balance = false;
+    // Receives the prompt share's per-call debug line (core/expert_delivery.h).
+    DiagnosticObserver diagnostic;
     // Host or disk experts: the route bias toward the experts the device holds of decode and
     // verification calls, with `prompts` also of prompt chunks (HybridExpertOptions::route_bias).
     float expert_route_bias        = 0.0F;

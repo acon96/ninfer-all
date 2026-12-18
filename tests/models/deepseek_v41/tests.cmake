@@ -32,3 +32,8 @@ ninfer_add_test(ninfer_deepseek_v41_loop_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loop_real.cpp"
   LIBRARIES ninfer_model_runtime ninfer::engine)
 set_tests_properties(ninfer_deepseek_v41_loop_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# The CPU experts' prompt-width window products: CPU-only, against the whole-call products.
+ninfer_add_test(ninfer_deepseek_v41_cpu_experts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_experts.cpp"
+  LIBRARIES ninfer_model_runtime)

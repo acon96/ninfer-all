@@ -1,13 +1,19 @@
 #pragma once
 
-// DeepSeek-V4.1's routed experts of a decode or verification call computed on CPU threads from
-// the stored GGUF blocks of host or disk experts: ExpertDelivery's CPU share of a call's misses.
-// For each pair, the expert's gate and up rows over the guarded input's q8_1 activation, the
-// clamped SwiGLU with the input's guard factor taken back (kernels::clamped_swiglu) rounded to
-// BF16 and quantized as q8_1, its down rows, and each row weighted by the pair's route into its
-// token's 2^-32 fixed-point sums, as the GPU's vector kernels compute them (gguf_expert_cpu,
-// fixed_point.cuh). The products are the GPU's bit for bit and integer sums do not depend on
-// order, so no split of a call's misses changes a bit of the block's output.
+// DeepSeek-V4.1's routed experts of a decode, verification or prompt-width call computed on CPU
+// threads from the stored GGUF blocks of host or disk experts: ExpertDelivery's CPU share of a
+// call's misses. For each pair, the expert's gate and up rows over the guarded input's q8_1
+// activation, the clamped SwiGLU with the input's guard factor taken back (kernels::clamped_swiglu)
+// rounded to BF16 and quantized as q8_1, its down rows, and each row weighted by the pair's route
+// into its token's 2^-32 fixed-point sums, as the GPU's vector kernels compute them
+// (gguf_expert_cpu, fixed_point.cuh). The products are the GPU's bit for bit and integer sums do
+// not depend on order, so no split of a call's misses changes a bit of the block's output.
+//
+// A prompt-width call's misses take the delivery's token windows (compute_window()): the window's
+// BF16 input crosses the bus window by window and the CPU quantizes it as q8_1 itself, so those
+// products may differ from the GPU's in their last bits, as Flash-Next's prompt share's do; each
+// pair's weighted down product lands compactly in the window's pair order (work.scatter), and the
+// family's second stage adds them into the same fixed-point sums by integer addition.
 
 #include "core/expert_delivery.h"
 #include "core/qtype.h"
@@ -48,14 +54,24 @@ public:
     [[nodiscard]] std::size_t input_bytes() const;
     // The products: int64 2^-32 fixed-point sums [tokens][hidden] of a call's CPU pairs.
     [[nodiscard]] std::size_t product_bytes() const;
+    // A prompt-width window's inputs, in the delivery's window plane, in order: the window's BF16
+    // rows [tokens][hidden], its pairs' FP32 route weights and its tokens' FP32 guard factors --
+    // ExpertCpuOptions::prompt_input_stride's three strides.
+    [[nodiscard]] static std::size_t prompt_input_bytes(int hidden, int top_k, int tokens);
 
     [[nodiscard]] bool supports(std::size_t layer) const override;
+    // A prompt-width call's misses compute in the delivery's token windows (compute_window()).
+    [[nodiscard]] bool prompt_windowed() const override { return true; }
     Done compute(const Work& work) override;
+    // One window: work.token_begin..token_end's tokens' BF16 rows at work.inputs (the plane's
+    // first input), the CPU pairs' weighted down products compacted into work.products in the
+    // window's pair order (row i of work.scatter), int64 2^-32 fixed point, `hidden` each.
+    Done compute_window(const Work& work) override;
 
 private:
     struct Job {
         std::int32_t expert = -1;
-        std::vector<int> pairs, tokens; // per column: the pair and its token
+        std::vector<int> pairs, tokens; // per column: the pair and its window-local token
         const std::uint8_t* gate_up = nullptr;
         const std::uint8_t* down    = nullptr;
         ops::GgufCpuActivation input, middle;
@@ -68,6 +84,7 @@ private:
     float limit_ = 0;
     ops::GgufCpuBackend backend_;
     std::vector<Job> jobs_;
+    std::vector<std::uint8_t> is_cpu_; // a window's pairs whose expert the CPU takes
 };
 
 } // namespace ninfer::models::deepseek_v41

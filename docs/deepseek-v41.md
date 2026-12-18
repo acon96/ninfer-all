@@ -501,8 +501,16 @@ own:
   ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#the-cpu-share-on-one-rtx-4090)), so `auto` copies every miss of disk experts; a
   share below `1` still gives the CPU its part.
 
-A call routing to half the block's experts or more, a call on the matrix kernel and every prompt
-chunk copy every miss.
+- **Prompt chunks.** A chunk's wide call can also leave the CPU a share of *every* missing expert
+  while the GPU copies and runs the rest (`--expert-prefill-cpu-share`,
+  [the prompt-width share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-prompt-width-share)): the chunk's tokens run through the CPU in token windows whose BF16 rows
+  cross the bus on a stream of their own, the CPU quantizes them as q8_1 and computes the window's
+  products, and its rows join the token's 2^-32 fixed-point sums beside the GPU's, so the split
+  never changes a result. `auto` copies every miss of disk experts; a fixed share below `1` still
+  gives the prompt share to host experts.
+
+A call routing to half the block's experts or more and a call on the matrix kernel copy every miss,
+and so does every prompt chunk unless `--expert-prefill-cpu-share` gives it a share.
 
 ## The Engram table
 

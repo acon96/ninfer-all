@@ -6,6 +6,7 @@
 #include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
 #include "ops/common/route_rank.cuh"
+#include "ops/common/fixed_point.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
@@ -2252,6 +2253,56 @@ void add_fixed(unsigned long long* sums, const void* products, const std::int32_
     add_fixed_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(
         sums, static_cast<const unsigned long long*>(products), flag, n);
     check_launch("add_fixed");
+}
+
+__global__ void add_weighted_rows_kernel(unsigned long long* __restrict__ sums,
+                                         const float* __restrict__ rows,
+                                         const float* __restrict__ weights,
+                                         const std::int32_t* __restrict__ run_ids, int top_k,
+                                         int hidden, std::int64_t total) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) { return; }
+    const int p = int(i / hidden);
+    if (run_ids[p] < 0) { return; }
+    const int h = int(i % hidden);
+    sums[std::int64_t(p / top_k) * hidden + h] +=
+        static_cast<unsigned long long>(ops::fixed_product(rows[i], weights[p]));
+}
+
+void add_weighted_rows(unsigned long long* sums, const float* rows, const float* weights,
+                       const std::int32_t* run_ids, int pairs, int top_k, int hidden,
+                       cudaStream_t stream) {
+    if (pairs <= 0) { return; }
+    const std::int64_t total = std::int64_t(pairs) * hidden;
+    add_weighted_rows_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(
+        sums, rows, weights, run_ids, top_k, hidden, total);
+    check_launch("add_weighted_rows");
+}
+
+__global__ void add_fixed_scatter_kernel(unsigned long long* __restrict__ sums,
+                                         const unsigned long long* __restrict__ products,
+                                         const std::int32_t* __restrict__ scatter,
+                                         const std::int32_t* __restrict__ count, int top_k,
+                                         int hidden, std::int64_t total) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total || *count <= 0) { return; }
+    const int r = int(i / hidden);
+    if (r >= *count) { return; }
+    const int t = scatter[r] / top_k;
+    const int h = int(i % hidden);
+    sums[std::int64_t(t) * hidden + h] += products[i];
+}
+
+void add_fixed_scatter(unsigned long long* sums, const void* products,
+                       const std::int32_t* scatter, const std::int32_t* count, int pairs, int top_k,
+                       int hidden, cudaStream_t stream) {
+    if (pairs <= 0) { return; }
+    // `pairs` bounds the row count: a window's rows never exceed the call's pairs.
+    const std::int64_t total = std::int64_t(pairs) * hidden;
+    add_fixed_scatter_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(
+        sums, static_cast<const unsigned long long*>(products), scatter, count, top_k, hidden,
+        total);
+    check_launch("add_fixed_scatter");
 }
 
 void moe_combine(const MoeCombineArgs& args, cudaStream_t stream) {

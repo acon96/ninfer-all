@@ -181,9 +181,11 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     }
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads != 0 || !hybrid.routing_profile.empty() ||
-         !hybrid.record_profile.empty())) {
-        throw std::invalid_argument("expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk)");
+         !hybrid.record_profile.empty() || hybrid.prefill_cpu_share ||
+         hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument("expert DMA shares, CPU threads, prompt shares and routing "
+                                    "profiles require host or disk experts "
+                                    "(--expert-residency host|disk)");
     }
     check_expert_route_bias(options);
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
@@ -191,11 +193,13 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                     "experts over several with --tensor-parallel");
     }
     if (options.tensor_parallel && (options.expert_residency == ExpertResidency::Device ||
-                                    hybrid.dma_share || hybrid.cpu_threads != 0)) {
+                                    hybrid.dma_share || hybrid.cpu_threads != 0 ||
+                                    hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance)) {
         throw std::invalid_argument("--tensor-parallel divides DeepSeek-V4.1's experts over the "
                                     "devices from host memory or the files "
                                     "(--expert-residency host|disk), every device copying its "
-                                    "misses (no --expert-dma-share or --expert-cpu-threads)");
+                                    "misses (no --expert-dma-share, --expert-cpu-threads or "
+                                    "--expert-prefill-cpu-share)");
     }
     if (options.rope_yarn || options.rope_yarn_factor > 1.0F || options.rope_scaling_factor > 1.0F) {
         throw std::invalid_argument("DeepSeek-V4.1 takes no rotation scaling: its compressed "
@@ -337,6 +341,9 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.expert_dma_share   = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads = hybrid.cpu_threads;
+    executor.expert_prefill_cpu_share   = hybrid.prefill_cpu_share;
+    executor.expert_prefill_cpu_balance = hybrid.prefill_cpu_balance;
+    executor.diagnostic                 = options.diagnostic_observer;
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.record_expert_profile     = !hybrid.record_profile.empty();

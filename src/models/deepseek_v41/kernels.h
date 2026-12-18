@@ -359,6 +359,18 @@ void moe_combine(const MoeCombineArgs& args, cudaStream_t stream);
 // theirs, modulo 2^64.
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream);
+// The GPU stage's product rows into the fixed-point sums: the pairs run_ids names (the call's ids
+// with the CPU's pairs left out) contribute fixed(rows[p] * weights[p]) to their token's sum,
+// rows[p] the pair's FP32 row, as the vector kernels' weighted output does.
+void add_weighted_rows(unsigned long long* sums, const float* rows, const float* weights,
+                       const std::int32_t* run_ids, int pairs, int top_k, int hidden,
+                       cudaStream_t stream);
+// The CPU's compacted prompt-window products into the fixed-point sums: product row i is the
+// product of the call's pair scatter[i], into its token's sum; *count rows, integer addition
+// keeping the windows' order independent.
+void add_fixed_scatter(unsigned long long* sums, const void* products,
+                       const std::int32_t* scatter, const std::int32_t* count, int pairs, int top_k,
+                       int hidden, cudaStream_t stream);
 
 // IQ4_NL rows of 256 values (144 bytes each) as BF16.
 void engram_rows(const std::uint8_t* rows, int count, __nv_bfloat16* out, cudaStream_t stream);
