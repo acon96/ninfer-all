@@ -583,6 +583,14 @@ struct HybridExpertOptions {
     // Flash-Next native experts copy every miss.
     std::optional<float> dma_share;
     std::uint32_t cpu_threads = 0; // automatic (cpu_spin_pool.h), or 1..256 within Windows affinity
+    // GGUF host experts: share 0..1 of a single-chunk prompt's wide call's missing experts the
+    // CPU computes on the vector arithmetic, in token windows (Qwen3.8-Flash-Next, Qwen4 only).
+    // The prompt's last bits may then differ from a share-off run; a fixed share stays
+    // reproducible run to run, a fitted one may not. Unset (default): off.
+    std::optional<float> prefill_cpu_share;
+    // --expert-prefill-cpu-share auto: the prompt share fitted to measured CPU and bus times
+    // (no share until the fit has enough prompt calls).
+    bool prefill_cpu_balance = false;
     // GGUF banks: copy missing experts into device staging while the cached ones run (staged), or
     // let the expert kernels read host experts across the bus (mapped; host experts only).
     bool mapped_misses = false;

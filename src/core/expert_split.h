@@ -42,6 +42,30 @@ public:
     // `gpu_least` stay on the GPU whatever the times.
     [[nodiscard]] std::size_t cpu_count(std::span<const int> pairs, double megabytes,
                                         std::size_t gpu_least = 0);
+    // Prompt width (a single-chunk prompt's wide call): the split whose copies and CPU products
+    // -- plus the call's activation and product traffic on the bus, D2H for the call's tokens and
+    // H2D for the CPU's pairs at the product width `hidden` -- end soonest. A split whose saved
+    // expert bytes are less than the traffic it adds never pays (the byte ceiling, the design's
+    // T*): it is skipped whatever the times, and with every split skipped by it the CPU takes none
+    // -- the share disables itself above the byte threshold, probe or no probe. A split past the
+    // CPU ceiling (a stale slow line) still lets the eight-call probe take one expert, so the
+    // CPU's line follows the machine. The CPU's time may not exceed the GPU's by more than a small
+    // margin even on stale lines. The first `gpu_least` stay on the GPU; `pairs` most first, as
+    // cpu_count.
+    [[nodiscard]] std::size_t cpu_count_prompt(std::span<const int> pairs, double megabytes,
+                                               std::uint32_t tokens, int hidden,
+                                               std::size_t gpu_least = 0);
+    // The compacted product rows a prompt share's buffer holds: `product_bytes` of it over the
+    // bytes one FP32 product row takes, floored. The call's products fit the buffer or the share
+    // gives way (cap_prompt_pairs).
+    [[nodiscard]] static std::uint32_t prompt_pair_rows(std::uint64_t product_bytes,
+                                                        std::uint32_t row_bytes);
+    // Caps a prompt share to its product buffer: `uses` most first, as the planner's order, and the
+    // CPU computes the last `cpu_count` (the fewest pairs). While their compacted products exceed
+    // `rows`, the share gives way from its most-paired expert; 0 when even the least-paired one
+    // does not fit.
+    [[nodiscard]] static std::size_t cap_prompt_pairs(std::span<const int> uses,
+                                                      std::size_t cpu_count, std::uint64_t rows);
     // A call's copies of `megabytes` took `microseconds`; its CPU products of `work` took theirs.
     void copied(double megabytes, double microseconds) { copy_.add(megabytes, microseconds); }
     void computed(double work, double microseconds) { cpu_.add(work, microseconds); }
