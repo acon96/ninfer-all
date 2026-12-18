@@ -352,11 +352,36 @@ Findings:
 - [ ] H4. Two follow-ups this found outside the prompt share. The same cliff is open to the other
       families' CPU shares: `gemma4`, `flint`, `inkling2`, `hy4_flash` and `deepseek_v41` build one
       job per expert with n its pairs across the batch, which 64 concurrent decodes with an MTP
-      draft can push past 16 tokens; either cut those jobs at `kGgufCpuVectorTokens` too, or tile
-      the token blocks inside `gguf_cpu_rows` so no caller can fall off it (tiling there also lets a
-      model keep one job per expert). And on this rig, unrelated to the window: `--expert-cpu-threads
-      28` or 32 against the 56 pinned threads, since `cpu_spin_pool.h` measured that one thread per
-      physical core saturates the weight reads and more threads than cores throttled the process.
+      draft can push past 16 tokens; either cut those jobs at the width in force, or tile the token
+      blocks inside `gguf_cpu_rows` so no caller can fall off it (tiling there also lets a model keep
+      one job per expert). Instrumented for the choice on 2026-12-18: the vector rows' width is now
+      the run-time `ops::gguf_cpu_vector_tokens()` (`NINFER_GGUF_CPU_VECTOR_TOKENS`, default 16, the
+      same bound the prompt share blocks its jobs at), the tile they compile with is
+      `kGgufCpuVectorTileTokens` = 64, and `ninfer_gguf_cpu_rows_bench` takes `--vector-tokens`
+      alongside `--tokens` and prints the rows a call took plus nanoseconds a row-token, so one run
+      on the rig reads as a table of width against fan-in. Measured here on AVX2 (one thread, Q5_K at
+      k 2560, 256 MB working set): 86 ns a row-token at 16 tokens of any width; at 17 tokens 4146 ns
+      through the scalar rows with the width at 16 against 85 ns with it at 32 or 64; at 64 tokens 83.5
+      ns with the width at 64. So the compiled tile costs nothing at the widths a call does not use,
+      and a width of 32 or 64 would keep a hot expert in one weight pass. And on this rig, unrelated
+      to the window: `--expert-cpu-threads 28` or 32 against the 56 pinned threads, since
+      `cpu_spin_pool.h` measured that one thread per physical core saturates the weight reads and more
+      threads than cores throttled the process.
+- [ ] H5. Qualify the vector rows above 16 tokens per format before any width above 16 ships.
+      Nothing past the width has ever run in production -- it all fell to the scalar rows -- so the
+      wide paths are unexercised code, and `test_gguf_expert_cpu`'s new blocked-versus-whole cases
+      found one that disagrees: with the width at 32, Q3_K's vector rows differ from the scalar
+      reference for 33 and more tokens (640x2560 and 2560x640, AVX2, first difference in the first
+      block, so at the rows themselves rather than where a block ends), while Q5_K, Q8_0 and IQ4_NL
+      give the scalar bits at 17, 33 and 65 tokens. The test therefore asserts the wide widths only
+      for the formats qualified (Q5_K at 640x2560, Q8_0 and IQ4_NL at both orientations), Q3_K only
+      at width 16, and `kGgufCpuVectorTokens` stays 16. Work: find which side of the Q3_K disagreement
+      is right against the FP64 oracle the same test uses (`check` at 33 tokens compares every backend
+      with the scalar rows bit for bit, so it fails the same way), fix the rows, then extend the
+      widths' format list and the `check` token lists past 16 format by format -- the i-quant rows
+      carry more decode state than Q5_K's and none of them has been looked at. Then the rig's
+      `--vector-tokens` table decides the shipped width, and H4's tiling inside `gguf_cpu_rows` can
+      retire the cliff for the families whose fan-in exceeds it.
 
 ---
 
