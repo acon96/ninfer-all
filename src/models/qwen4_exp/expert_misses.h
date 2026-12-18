@@ -33,7 +33,8 @@
 // computes them on the vector arithmetic in token windows (MissOptions::cpu_window) from compacted
 // products the second stage adds through their pair indices -- the prompt's last bits may then
 // differ from a share-off run (a fixed share stays reproducible run to run; a fitted one may not),
-// and the GPU keeps the matrix kernel for the rest. GGUF host experts only.
+// and the GPU keeps the matrix kernel for the rest. A window of one call's width is the expert-major
+// shape: one job per expert, its whole call's pairs, its weights read once. GGUF host experts only.
 
 #include "core/device.h"
 #include "core/expert_disk.h"
@@ -132,9 +133,12 @@ struct MissOptions {
     // count: the first calls take no share). The CPU line takes the product phases only, and the
     // activation traffic is the busy token windows the split copies.
     bool prefill_balance         = false;
-    // Tokens of one window a prompt-wide call's CPU jobs take, bounding the D2H input slice, the
-    // quantized activations and each expert's columns per window; the call's compacted products
-    // stay one buffer. 16..256; 0: 64.
+    // Tokens of one window a prompt-wide call's CPU jobs take, bounding the D2H input slice and the
+    // quantized activations; each expert's own activation holds its own rows, and the call's
+    // compacted products stay one buffer. ExpertSplit::kPrefillWindowMin..kPrefillWindowMax;
+    // 0: ExpertSplit::kPrefillWindowDefault. An expert's weights are read once per window it takes
+    // a token in, so a window as wide as the call gives one job per expert, its weights read once:
+    // NINFER_PREFILL_CPU_WINDOW forces a width for A/B runs of that shape.
     std::uint32_t cpu_window     = 64;
     // Receives the prompt share's per-call debug line (experts taken, pairs, bytes avoided,
     // D2H/H2D bytes, microseconds). Empty: no line.

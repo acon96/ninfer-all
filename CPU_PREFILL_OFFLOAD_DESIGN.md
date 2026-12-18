@@ -473,6 +473,14 @@ so a small share whose tokens fall in a few windows pays for those windows rathe
 input plane above. Window-granular skipping remains the shipped filter; per-token filtering within
 a window is the open 5.4 item.
 
+The window also sets the CPU's *weight* traffic: a job is one expert over one window, and the matrix
+kernel reads that expert's whole gate, up and down once per job whatever its row count, so an expert
+reads its weights once per window it takes a token in -- about once per pair when pairs are sparse.
+`ExpertSplit::clamp_prefill_window` bounds the width (default 64; `NINFER_PREFILL_CPU_WINDOW` forces
+one for A/B runs), and a window as wide as the call is the expert-major shape this section's cost
+model assumes: one job per expert, one weight read, cost in `cpu_work` rising with the expert's
+pairs instead of multiplying by them.
+
 ### 5.5 Planner and cost model
 
 **Order: fewest pairs first.** Copy cost per expert is `s_e / B_link`, constant in the

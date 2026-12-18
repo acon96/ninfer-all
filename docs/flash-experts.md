@@ -389,16 +389,25 @@ rounds' host enqueue -- prices the busy token windows a candidate split actually
 than the whole input plane, and takes no share until its first few prompt calls, so it may vary
 near-tie tokens between runs.
 
-The call's tokens run through the CPU in windows of 64 (`MissOptions::cpu_window`, 16..256): each
+The call's tokens run through the CPU in windows of 64 (`MissOptions::cpu_window`, 16..4096): each
 window's BF16 activations cross the bus on a stream of their own beside the rank's expert copy
 stream, while the window before it computes, so a window's copy is never ordered behind the GPU's
 expert-copy rounds; a window no CPU expert takes is skipped outright, and a window's jobs and
-activation buffers are reused across windows and calls. The CPU workers spin while the windows
+activation buffers are reused across windows and calls, each expert's own activation holding its own
+rows. The CPU workers spin while the windows
 compute, and only the window's tokens that route to a CPU expert are quantized. The products come
 back compacted -- one FP32 row per CPU pair, at most 128 MiB per call, the share giving way from
 its most-paired expert first -- with each row's call pair index, so the second stage adds them into
 the same 2^-32 fixed-point sum as its own, in any order. The GPU keeps the matrix kernel for the
 rest.
+
+An expert's weights are read once per window it takes a token in, so the window width sets the CPU's
+weight traffic: at 64 tokens a window, an expert with six pairs reads its weights six times.
+`NINFER_PREFILL_CPU_WINDOW` forces another width (16..4096 tokens, an A/B route for diagnosis rather
+than a serving mode) -- one as wide as the prompt chunk gives every CPU expert a single job with all
+its pairs and one weight read, which is the shape the window loop approaches at its widest. The
+prompt debug line names the window count with the pairs, so `1 window` is the wide shape and 64 is
+the default.
 
 This is a short-chunk feature. The CPU's experts cross no bus as *weights*, but their activations
 (D2H) and products (H2D) do, and the planner's byte ceiling skips any split whose saved expert
