@@ -215,6 +215,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_cache_bytes = options.expert_cache_bytes;
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
+    run.expert_prefill_cpu_share   = hybrid.prefill_cpu_share;
+    run.expert_prefill_cpu_balance = hybrid.prefill_cpu_balance;
+    run.diagnostic                 = options.diagnostic_observer;
     run.disk               = {hybrid.mirror, hybrid.direct};
     run.expert_parallel    = options.tensor_parallel;
     run.expert_split       = options.tensor_split;

@@ -152,4 +152,106 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             std::chrono::duration<double, std::micro>(done - started).count()};
 }
 
+ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
+    using Clock        = std::chrono::steady_clock;
+    const int latent = latent_, width = width_, routes = routes_;
+    const int pairs  = int(work.ids.size());
+    const int from   = std::max(0, work.token_begin * routes);
+    const int to     = std::min(pairs, work.token_end * routes);
+    const int tokens = work.token_end - work.token_begin;
+    if (tokens <= 0 || from >= to || (to - from) % routes != 0 || work.experts.empty()) {
+        throw std::invalid_argument("Mistral 5 CPU experts: a window of whole tokens");
+    }
+    const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);
+    inputs_.resize(std::size_t(tokens) * latent);
+    const auto converted = Clock::now();
+    for (std::size_t i = 0; i < inputs_.size(); ++i) {
+        inputs_[i] = std::bit_cast<float>(std::uint32_t(values[i]) << 16);
+    }
+    const double quantize_us =
+        std::chrono::duration<double, std::micro>(Clock::now() - converted).count();
+    // The window's CPU pairs in ascending order: product row i of work.scatter's window is the
+    // i-th of them, as the delivery's scatter maps them.
+    is_cpu_.assign(std::size_t(*std::max_element(work.experts.begin(), work.experts.end())) + 1, 0);
+    for (const auto e : work.experts) { is_cpu_[std::size_t(e)] = 1; }
+    std::vector<int> row_of(std::size_t(to - from), -1);
+    int prod_rows = 0, widest = 0;
+    for (int p = from; p < to; ++p) {
+        const std::int32_t e = work.ids[std::size_t(p)];
+        if (e >= 0 && std::size_t(e) < is_cpu_.size() && is_cpu_[std::size_t(e)]) {
+            row_of[std::size_t(p - from)] = prod_rows++;
+        }
+    }
+    groups_.clear();
+    std::size_t columns = 0;
+    for (std::size_t i = 0; i < work.experts.size(); ++i) {
+        if (work.blobs[i].size() < 2) {
+            throw std::invalid_argument("Mistral 5 CPU experts: an expert without its blobs");
+        }
+        bool open = false;
+        int count = 0;
+        for (int p = from; p < to; ++p) {
+            if (work.ids[std::size_t(p)] != work.experts[i]) { continue; }
+            ++count;
+            if (!open || groups_.back().size == kCpuColumns) {
+                groups_.push_back({reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]),
+                                   reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]),
+                                   {},
+                                   0,
+                                   columns});
+                open = true;
+            }
+            groups_.back().pairs[groups_.back().size++] = p;
+            ++columns;
+        }
+        widest = std::max(widest, count);
+    }
+    middle_.resize(columns * width);
+    rows_.resize(columns * latent);
+    const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
+    auto* products = reinterpret_cast<std::uint16_t*>(work.products);
+    double gate_up_us = 0, down_us = 0;
+    const auto phase = [&](bool up) {
+        const int k = up ? latent : width, n = up ? width : latent;
+        std::vector<RowPart> parts;
+        for (const Group& g : groups_) { parts.push_back({n, ExpertSplit::cpu_work(1.0, g.size)}); }
+        const auto tasks = row_tasks(parts, threads, kRowQuantum);
+        const auto begun = Clock::now();
+        run(work.pool, tasks.size(), [&](std::size_t index) {
+            const RowTask& task = tasks[index];
+            const Group& g      = groups_[task.part];
+            CpuRowsCall call;
+            call.weights  = up ? g.up : g.down;
+            call.k        = k;
+            call.begin    = task.begin;
+            call.end      = task.end;
+            call.columns  = g.size;
+            call.activate = up;
+            for (int c = 0; c < g.size; ++c) {
+                call.x[c] = up ? inputs_.data() + std::size_t(g.pairs[c] / routes - work.token_begin) * latent
+                               : middle_.data() + (g.at + c) * width;
+                call.out[c] = (up ? middle_.data() : rows_.data()) + (g.at + c) * n;
+            }
+            rows(call, backend_);
+            if (up) { return; }
+            for (int c = 0; c < g.size; ++c) {
+                auto* to_row = products + std::size_t(row_of[std::size_t(g.pairs[c] - from)]) * latent;
+                for (int r = task.begin; r < task.end; ++r) {
+                    to_row[r] = std::uint16_t(std::bit_cast<std::uint32_t>(call.out[c][r]) >> 16);
+                }
+            }
+        });
+        const double microseconds =
+            std::chrono::duration<double, std::micro>(
+                (work.pool ? work.pool->finished() : Clock::now()) - begun).count();
+        if (up) { gate_up_us += microseconds; } else { down_us += microseconds; }
+    };
+    phase(true);
+    phase(false);
+    return {std::size_t(prod_rows) * latent * 2, quantize_us + gate_up_us + down_us,
+            ExpertCpuPhases{.quantize = quantize_us, .gate_up = gate_up_us, .middle = 0,
+                            .down     = down_us},
+            std::uint32_t(groups_.size()), widest};
+}
+
 } // namespace ninfer::models::mistral5

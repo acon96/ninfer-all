@@ -1,6 +1,8 @@
 #pragma once
 
 #include "models/mistral5/kv_rows.h"
+
+#include <ninfer/engine_options.h>
 #include "ninfer/kv_cache_storage.h"
 #include "models/mistral5/model.h"
 #include "models/expert_profile.h"
@@ -32,6 +34,13 @@ struct Options {
     // rest (cpu_experts.h). Unset: each call splits its misses by measured CPU and bus speeds.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads{}; // 0: pool_cpu_count()
+    // The share of a prompt call's wide call's missing experts the CPU computes in the delivery's
+    // token windows (--expert-prefill-cpu-share). Unset and not balancing: off. A fitted split
+    // takes no share until the fit has seen enough prompt calls.
+    std::optional<float> expert_prefill_cpu_share;
+    bool expert_prefill_cpu_balance{};
+    // Receives the prompt share's per-call debug line (core/expert_delivery.h).
+    DiagnosticObserver diagnostic;
     ExpertDiskReads disk{};
     // Expert parallelism over every device of the context (--tensor-parallel, host or disk
     // experts): each device serves a contiguous share of every layer's routed experts from a

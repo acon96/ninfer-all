@@ -102,6 +102,11 @@ void map_ids(int* ids, const int* map, int count, cudaStream_t stream);
 template <class G>
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
                int n, int routes, cudaStream_t stream);
+// The CPU's compacted prompt-window product rows into the call's product rows: products[scatter[i]]
+// = rows[i] for i < *count (ExpertDelivery::Call::scatter); `bound` bounds the row count.
+template <class G>
+void scatter_rows(const void* rows, B* products, const int* scatter, const int* count, int bound,
+                  cudaStream_t stream);
 // The weighted and normalized latent sum of each token's products.
 template <class G>
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,

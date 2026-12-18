@@ -396,6 +396,16 @@ __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, con
     to[i]       = from[i];
 }
 
+// Block i: the CPU's i-th compacted prompt-window product row into the call's product row
+// scatter[i], where *count says how many there are (ExpertDelivery::Call::scatter).
+template <class G>
+__global__ void scatter_kernel(const uint4* from, uint4* to, const int* scatter, const int* count) {
+    const int i = blockIdx.x;
+    if (i >= *count) { return; }
+    const int pair = scatter[i];
+    to[pair * (G::latent / 8) + threadIdx.x] = from[i * (G::latent / 8) + threadIdx.x];
+}
+
 // Block p: the row of pair p from another rank's products, where that rank holds its expert.
 template <class G>
 __global__ void gather_kernel(const uint4* from, uint4* to, const int* ids, int first, int last) {
@@ -476,6 +486,14 @@ void take_rows(const void* rows, B* products, const int* cached, const int* miss
                int n, int routes, cudaStream_t stream) {
     take_kernel<G><<<n * routes, G::latent / 8, 0, stream>>>(
         static_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), cached, missing, cpu);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+void scatter_rows(const void* rows, B* products, const int* scatter, const int* count, int bound,
+                  cudaStream_t stream) {
+    scatter_kernel<G><<<bound, G::latent / 8, 0, stream>>>(
+        static_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), scatter, count);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -569,6 +587,7 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
 #define NINFER_MISTRAL5_EXPERTS(G)                                                                \
     template void take_rows<G>(const void*, B*, const int*, const int*, const int*, int, int,     \
                                cudaStream_t);                                                     \
+    template void scatter_rows<G>(const void*, B*, const int*, const int*, int, cudaStream_t);    \
     template void gather_rows<G>(const B*, B*, const int*, int, int, int, int, cudaStream_t);     \
     template void narrow_experts<G>(const Layer&, const void* const*, int, const int*, const B*,  \
                                     B*, B*, int, int, cudaStream_t);                              \

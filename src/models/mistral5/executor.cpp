@@ -4,6 +4,7 @@
 #include "models/weight_read_ahead.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/expert_split.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
 #include "core/image_blocks.h"
@@ -580,11 +581,31 @@ struct Core {
                 const int most              = (kernels::grouped_pairs - 1) / routes;
                 cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes);
                 transport.cpu.products      = cpu_experts.get();
-                transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
-                transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
+                // A prompt call's input is its whole chunk's latents, and its compacted products
+                // the share's rows: the buffers hold the prompt share's share of them beside the
+                // decode call's.
+                const std::size_t chunk = options.prefill_chunk;
+                transport.cpu.input_bytes =
+                    CpuExperts::input_bytes(latent, std::max(most, int(chunk)));
+                transport.cpu.product_bytes = std::max(
+                    CpuExperts::product_bytes(latent, most, routes),
+                    std::min<std::size_t>(chunk * routes * latent * 2, 128ULL << 20));
                 transport.cpu.share         = 1.0 - double(dma_share);
                 transport.cpu.balance       = !options.expert_dma_share;
                 transport.cpu.threads       = options.expert_cpu_threads;
+                if (options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance) {
+                    // The prompt share (--expert-prefill-cpu-share): a prompt call's misses take
+                    // the delivery's token windows beside the decode split above, in the built-in
+                    // window (the family has no window-size option of its own).
+                    transport.cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
+                    transport.cpu.prompt_top_k      = std::uint32_t(routes);
+                    transport.cpu.prompt_row_bytes  = std::uint32_t(latent * 2);
+                    transport.cpu.prompt_input_stride = {std::uint32_t(latent * 2)};
+                    transport.cpu.prompt_over_tokens = std::uint32_t(most);
+                    transport.cpu.prompt_share       = options.expert_prefill_cpu_share;
+                    transport.cpu.prompt_balance     = options.expert_prefill_cpu_balance;
+                    transport.cpu.diagnostic         = options.diagnostic;
+                }
             }
             delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
                                                         transport);
@@ -1268,10 +1289,12 @@ struct Core {
         }
         if (delivery) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(latent, n)};
+            // The CPU's operands on every call the CPU can serve: narrow and verification calls
+            // compute their misses whole, prompt-width calls in the delivery's token windows
+            // (whose inputs cross the bus window by window on the delivery's own stream).
             call = delivery->begin(l.bank, held, n * routes, stream,
-                                   cpu_experts && narrow(n)
-                                       ? std::span(&input, 1)
-                                       : std::span<const ExpertDelivery::Input>());
+                                   cpu_experts ? std::span(&input, 1)
+                                               : std::span<const ExpertDelivery::Input>());
         }
     }
 
@@ -1357,14 +1380,25 @@ struct Core {
                                          routing.p, n, routes, stream);
             } else {
                 // A narrow call's experts at hand run while the others arrive or the CPU computes
-                // them.
+                // them. The GPU's stage takes the call's ids with the CPU's pairs left out
+                // (Call::run_ids), so their experts cross no bus twice; the products of the CPU's
+                // pairs land through the delivery's scatter (a prompt window's compacted rows) or
+                // pair-indexed (a whole-call share).
+                const int* stage =
+                    call.run_ids
+                        ? call.run_ids
+                        : (ranges.empty() ? ids : static_cast<const int*>(local.p));
                 held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
-                              ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
-                              products, routing.p, n, stream);
+                              stage, down, tmp, products, routing.p, n, stream);
             }
             if (call.cpu && delivery) {
-                kernels::take_rows<G>(call.products, products, call.cached_ids, call.missing_ids,
-                                      call.cpu, n, routes, stream);
+                if (call.scatter) {
+                    kernels::scatter_rows<G>(call.products, products, call.scatter,
+                                             call.scatter_rows, n * routes, stream);
+                } else {
+                    kernels::take_rows<G>(call.products, products, call.cached_ids,
+                                          call.missing_ids, call.cpu, n, routes, stream);
+                }
             }
             if (!ranges.empty()) {
                 const auto parts =
