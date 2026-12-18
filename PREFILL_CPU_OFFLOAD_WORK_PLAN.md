@@ -317,29 +317,46 @@ Findings:
       The slow and fast layers are not separated by pairs (13: 877 pairs 113.3 ms; 19: 876 pairs
       10.0 ms), by pairs per expert, by the experts taken or the missing count, and the slow set
       shifts between chunks. With one window there is nothing left to overlap, so wall is CPU plus
-      about 1 ms: the extra time is inside the four pool phases, not in a copy wait. Two candidate
-      mechanisms remain -- the GPU rounds' host enqueue, which runs on the calling thread *inside*
-      the gate and up phase and blocks there when the copy queue is full (largest in the widest
-      chunk, where the GPU has the most work queued and where the only slow layer of the 2304-token
-      chunk and 14 of 45 of the 4096-token chunk sit), and per-job matrix cost at a hot expert's
-      fan-in. The repo's rows benchmark (`ninfer_gguf_cpu_rows_bench`, 1-8 tokens) does not reach
-      either; a host build with a real CPU does.
+      about 1 ms: the extra time is inside the four pool phases, not in a copy wait.
       Do not make the wide window the default on this evidence.
 
-- [ ] H3. Name the phase a prompt CPU call spends its time in (in tree 2026-12-18). The prompt
-      debug line now carries `widest expert N pairs` and the four phases -- `quantize`, `gate and
-      up` (with the rounds' host enqueue named inside it), `middle`, `down` -- so one run of the
-      same command says which mechanism the slow layers are in: a large `rounds' host enqueue` is
-      the copy queue backing up on the calling thread (the fix is to issue the rounds before the
-      CPU call, not to widen or narrow windows); time spread evenly over the phases with a large
-      `widest expert` is per-job matrix cost at a hot expert's fan-in (the fix bounds a job's rows
-      and re-reads weights a few times per hot expert); time in `quantize` with a large token count
-      is the shared plane's quantization, which is per distinct token and does not care about the
-      window. Also on the same rig and unrelated to the window: `--expert-cpu-threads 28` or `32`
-      against 56 on this 32-core host, since `cpu_spin_pool.h` measured that one thread per
-      physical core saturates the weight reads and more threads throttled the process.
-      Recorded in the debug line only; nothing but the line changed, and the planner still receives
-      the same total. Verified: `expert_misses.cu` compiles through the host shim with -Werror.
+- [x] H3. Name the phase a prompt CPU call spends its time in (in tree, and it settled the question
+      on 2026-12-18). The prompt debug line carries `widest expert N pairs`, the job count and the
+      four phases -- `quantize`, `gate and up` (with the rounds' host enqueue named inside it),
+      `middle`, `down`. On the rig (build ed83c27f4, the wide window still forced) the rounds' host
+      enqueue is 0.4-2.9 ms on every layer, slow and fast alike, so the copy queue is not the
+      mechanism; on a slow layer both row phases inflate together (layer 0 at 4096 tokens: 1941
+      pairs, gate and up 285.6 ms, down 136.0 ms) while `quantize` (5.4) and `middle` (0.7) keep
+      their fast-layer sizes. One variable separates the two populations in every chunk of both
+      runs: the widest expert. Slow layers have one taking at least 17 tokens of the window, fast
+      layers at most 16 (the 4096-token chunk puts 753 pairs at 17 tokens in 66.3 ms beside 732
+      pairs at 14 tokens in 8.5 ms; the 2304-token chunk's two slow layers have 22 and 17).
+      Cause: `kMaxTokens` in `gguf_expert_cpu_x86_rows.h` -- `rows_x86` gives an activation of more
+      than 16 tokens to `rows_scalar`, about fifty times slower a token. Measured here on AVX2 with
+      the project's flags (`-ffp-contract=off`), one thread, the Flash-Next gate (640 x 2560 Q5_K):
+      16 tokens 0.95 ms (55 GFLOP/s), 17 tokens 45.7 ms (1.2 GFLOP/s). The 64-token window never
+      reached it, because one expert rarely takes 17 of 64 consecutive tokens; widening the window
+      to the whole chunk moved every hot expert past it, which is why the wide run's slow set is
+      exactly its hot experts. Fixed in tree: the prompt share cuts an expert's tokens in a window
+      into blocks of the width the vector rows cover -- `ops::kGgufCpuVectorTokens`, the published
+      constant `kMaxTokens` now derives from -- so every job runs on the vector rows and a hot
+      expert's weights are read ceil(n/16) times instead of once per 64-token window. The narrow
+      path was already inside the bound (it takes experts of at most `kGgufMoeVectorPairs` = 8 pairs).
+      Lossless: `test_gguf_expert_cpu`'s new `check_blocked` asserts that a matrix's tokens computed
+      in blocks of that width give the same bits as one call over all of them (Q5_K, Q3_K, Q8_0 at
+      640 x 2560 and 2560 x 640, 17 and 33 tokens, every available vector backend) -- that is, the
+      products the wide-window run got from the scalar rows and the ones the blocks get from the
+      vector rows agree exactly. Verified here for AVX2: 12 of 12 cases equal, the test reports OK.
+      The wide window stays off until the rig re-measures it with the blocks in place.
+
+- [ ] H4. Two follow-ups this found outside the prompt share. The same cliff is open to the other
+      families' CPU shares: `gemma4`, `flint`, `inkling2`, `hy4_flash` and `deepseek_v41` build one
+      job per expert with n its pairs across the batch, which 64 concurrent decodes with an MTP
+      draft can push past 16 tokens; either cut those jobs at `kGgufCpuVectorTokens` too, or tile
+      the token blocks inside `gguf_cpu_rows` so no caller can fall off it (tiling there also lets a
+      model keep one job per expert). And on this rig, unrelated to the window: `--expert-cpu-threads
+      28` or 32 against the 56 pinned threads, since `cpu_spin_pool.h` measured that one thread per
+      physical core saturates the weight reads and more threads than cores throttled the process.
 
 ---
 

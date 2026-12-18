@@ -205,9 +205,9 @@ inline __m256i live_ints(const std::int32_t* from, int live) {
     return _mm256_maskload_epi32(reinterpret_cast<const int*>(from), live_mask(live));
 }
 
-// The tokens whose sums one pass over the rows holds.
-constexpr int kMaxTokens = 16;
-
+// The vector rows keep one vector of a token's four partial sums, so they cover an activation of
+// kGgufCpuVectorTokens tokens (gguf_expert_cpu.h) in one weight pass.
+constexpr int kMaxTokens = kGgufCpuVectorTokens;
 // A slice's product from its dots (decode_slice's factors f0, f1 and the activation's scale a):
 // Whole (f0 a) dot; Halves IQ2_XS's, IQ2_S's and IQ1_M's a fma(f0, dot0, f1 dot1); SixK Q6_K's
 // a (f0 dot0 + f1 dot1); Minimum Q4_K's and Q5_K's (f0 a) dot - f1 s and Delta IQ1_S's

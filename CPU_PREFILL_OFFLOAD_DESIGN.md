@@ -473,13 +473,15 @@ so a small share whose tokens fall in a few windows pays for those windows rathe
 input plane above. Window-granular skipping remains the shipped filter; per-token filtering within
 a window is the open 5.4 item.
 
-The window also sets the CPU's *weight* traffic: a job is one expert over one window, and the matrix
-kernel reads that expert's whole gate, up and down once per job whatever its row count, so an expert
-reads its weights once per window it takes a token in -- about once per pair when pairs are sparse.
-`ExpertSplit::clamp_prefill_window` bounds the width (default 64; `NINFER_PREFILL_CPU_WINDOW` forces
-one for A/B runs), and a window as wide as the call is the expert-major shape this section's cost
-model assumes: one job per expert, one weight read, cost in `cpu_work` rising with the expert's
-pairs instead of multiplying by them.
+The window also sets the CPU's *weight* traffic: the matrix kernel reads an expert's whole gate, up
+and down once per job whatever its row count, so an expert reads its weights once per window it
+takes a token in -- about once per pair when pairs are sparse. `ExpertSplit::clamp_prefill_window`
+bounds the width (default 64; `NINFER_PREFILL_CPU_WINDOW` forces one for A/B runs), and a window as
+wide as the call is the expert-major shape this section's cost model assumes: one weight read per
+expert per block of `kGgufCpuVectorTokens` of its tokens, cost in `cpu_work` rising with the expert's
+pairs instead of multiplying by them. That block width is the vector rows' own: they compute an
+activation of at most 16 tokens in one weight pass and take the scalar rows past it, measured fifty
+times slower a token, so one job of 17 tokens costs more than one of 16 and one of 1.
 
 ### 5.5 Planner and cost model
 
