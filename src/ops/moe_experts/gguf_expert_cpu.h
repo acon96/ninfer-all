@@ -91,27 +91,33 @@ public:
     [[nodiscard]] int k() const noexcept { return k_; }
     [[nodiscard]] QType format() const noexcept { return format_; }
     [[nodiscard]] const std::int8_t* codes(int token) const noexcept {
-        return codes_.data() + std::size_t(token) * k_;
+        return (codes_w ? codes_w : codes_.data()) + std::size_t(token) * k_;
     }
     // One scale per 32 values: q8_1's d, rounded to binary16.
     [[nodiscard]] const float* scales(int token) const noexcept {
-        return scales_.data() + std::size_t(token) * groups_;
+        return (scales_w ? scales_w : scales_.data()) + std::size_t(token) * groups_;
     }
     // Per 32 values, the sum of their codes (Q2_0's offset term, Q2_K's minimum terms).
     [[nodiscard]] const std::int32_t* sums(int token) const noexcept {
-        return sums_.data() + std::size_t(token) * groups_;
+        return (sums_w ? sums_w : sums_.data()) + std::size_t(token) * groups_;
     }
     // Per 32 values, the sum of the first 16 values' codes (Q2_K's first half).
     [[nodiscard]] const std::int32_t* first_sums(int token) const noexcept {
-        return first_sums_.data() + std::size_t(token) * groups_;
+        return (first_sums_w ? first_sums_w : first_sums_.data()) + std::size_t(token) * groups_;
     }
     // Per 32 values, q8_1's s: their sum as a warp adds them, rounded to binary16 (the K-quants'
     // minimum term).
     [[nodiscard]] const float* value_sums(int token) const noexcept {
-        return value_sums_.data() + std::size_t(token) * groups_;
+        return (value_sums_w ? value_sums_w : value_sums_.data()) + std::size_t(token) * groups_;
     }
 
     [[nodiscard]] int groups() const noexcept { return groups_; }
+
+    // A view of tokens [token_begin, token_begin + count) over this activation's storage: its
+    // tokens() is count, its per-token accessors address the view's first token, and its capacity()
+    // stays the owner's. gguf_cpu_rows tiles a call wider than the width in force through these, so
+    // no caller has to cut one itself; the owner must outlive the view.
+    [[nodiscard]] GgufCpuActivation window(int token_begin, int count) const;
 
 private:
     void quantize_group(int token, int group, const float* values);
@@ -120,11 +126,17 @@ private:
     std::vector<std::int8_t> codes_;
     std::vector<float> scales_, value_sums_;
     std::vector<std::int32_t> sums_, first_sums_;
+    // Window mode (window()): non-null bases over another activation's storage, already offset to
+    // the view's first token.
+    const std::int8_t* codes_w = nullptr;
+    const float *scales_w = nullptr, *value_sums_w = nullptr;
+    const std::int32_t *sums_w = nullptr, *first_sums_w = nullptr;
 };
 
-// Tokens an activation may hold for the vector rows by default: past the width in force the rows are
-// the scalar ones, an order of magnitude slower a token, so a caller holding more tokens of one
-// matrix issues several products of at most that width.
+// Tokens an activation may hold for the vector rows by default. gguf_cpu_rows tiles a call holding
+// more tokens than the width in force into blocks of it, so no caller issues several products itself;
+// the width bounds how many tokens one weight pass of the vector rows serves (the scalar rows, kept
+// as the reference, take any count at an order of magnitude slower a token).
 inline constexpr int kGgufCpuVectorTokens = 16;
 
 // The widest activation the compiled vector rows can take. Their accumulators are four lane-quarter

@@ -845,10 +845,12 @@ void check_silu(std::mt19937& rng) {
 
 } // namespace
 
-// The Engine splits one matrix's tokens over several products when it takes more tokens than the
-// vector rows cover in a weight pass (the width in force, `width`): a prompt's hot expert is cut into
-// blocks of that width, while one call of the same tokens takes the scalar rows. The products must
-// not depend on where the split falls, so every block's products equal the whole call's.
+// The Engine used to split one matrix's tokens over several products when it took more tokens than
+// the vector rows cover in a weight pass (the width in force, `width`); gguf_cpu_rows now tiles such
+// a call into blocks of the width itself. A prompt's hot expert is cut into those blocks, while one
+// call of the same tokens runs the very vector rows per block. The products must not depend on
+// where the split falls, so every block's products equal the whole call's, and one whole call
+// equals the split ones.
 void check_blocked(QType format, int rows, int k, int tokens, int width, std::mt19937& rng) {
     std::normal_distribution<float> normal(0.0F, 1.0F);
     const Matrix m = make(format, rows, k, rng);
@@ -860,7 +862,8 @@ void check_blocked(QType format, int rows, int k, int tokens, int width, std::mt
     std::vector<std::uint16_t> x(std::size_t(tokens) * std::size_t(m.k));
     for (auto& v : x) { v = bf16(normal(rng)); }
     const GgufCpuMatrix w{m.format, staged.data(), m.row_bytes, m.rows, m.k};
-    std::vector<float> whole(std::size_t(tokens) * m.rows), split(whole.size());
+    std::vector<float> whole(std::size_t(tokens) * m.rows), split(whole.size()),
+                        tiled(whole.size());
     GgufCpuActivation a(tokens, m.k);
     a.prepare_bf16(m.format, x.data(), m.k, tokens);
     gguf_cpu_rows(w, a, 0, m.rows, whole.data(), m.rows, GgufCpuBackend::Scalar);
@@ -878,9 +881,13 @@ void check_blocked(QType format, int rows, int k, int tokens, int width, std::mt
                           backend);
         }
         require(whole == split, "a matrix split at the vector rows' width differs from the whole one");
+        // One call of every token: gguf_cpu_rows tiles it into the width's blocks itself.
+        std::fill(tiled.begin(), tiled.end(), 0.0F);
+        gguf_cpu_rows(w, a, 0, m.rows, tiled.data(), m.rows, backend);
+        require(tiled == split, "one call tiled at the vector rows' width differs from the split one");
         std::cout << gguf_cpu_backend_name(backend) << " format " << int(format) << " " << m.rows
                   << "x" << m.k << " in blocks of " << width << ": " << tokens
-                  << " tokens equal the whole call\n";
+                  << " tokens equal the whole call, tiled and split alike\n";
     }
     gguf_cpu_set_vector_tokens(was);
 }

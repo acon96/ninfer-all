@@ -805,11 +805,42 @@ void GgufCpuActivation::load_q8_1(QType format, const std::int8_t* codes, const 
     }
 }
 
+GgufCpuActivation GgufCpuActivation::window(int token_begin, int count) const {
+    if (token_begin < 0 || count < 0 || token_begin + count > tokens_) {
+        throw std::invalid_argument("GGUF CPU activation: window past its tokens");
+    }
+    GgufCpuActivation view;
+    view.capacity_ = capacity_;
+    view.k_        = k_;
+    view.groups_   = groups_;
+    view.tokens_   = count;
+    view.format_   = format_;
+    view.codes_w        = codes_.data() + std::size_t(token_begin) * k_;
+    view.scales_w       = scales_.data() + std::size_t(token_begin) * groups_;
+    view.value_sums_w   = value_sums_.data() + std::size_t(token_begin) * groups_;
+    view.sums_w         = sums_.data() + std::size_t(token_begin) * groups_;
+    view.first_sums_w   = first_sums_.data() + std::size_t(token_begin) * groups_;
+    return view;
+}
+
 void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                    float* y, std::size_t y_stride, [[maybe_unused]] GgufCpuBackend backend) {
     if (!gguf_cpu_supported(w.format) || w.format != x.format() || w.k != x.k() || !w.data ||
         row_begin < 0 || row_end > w.rows || row_begin > row_end) {
         throw std::invalid_argument("GGUF CPU expert: mismatched matrix, activation or rows");
+    }
+    // Tile a call wider than the width in force into blocks of it: a token's products do not depend
+    // on another's, so the tiles equal the whole call (test_gguf_expert_cpu's blocked-versus-whole
+    // cases), and the vector rows keep their rate past the width instead of the scalar rows taking
+    // the whole call an order of magnitude slower a token. No caller has to cut one itself.
+    const int width = gguf_cpu_vector_tokens();
+    if (x.tokens() > width) {
+        for (int begin = 0; begin < x.tokens(); begin += width) {
+            const int count = std::min(width, x.tokens() - begin);
+            gguf_cpu_rows(w, x.window(begin, count), row_begin, row_end,
+                          y + std::size_t(begin) * y_stride, y_stride, backend);
+        }
+        return;
     }
 #if defined(NINFER_CPU_EXPERT_X86)
     switch (gguf_cpu_rows_backend(w.format, backend)) {
