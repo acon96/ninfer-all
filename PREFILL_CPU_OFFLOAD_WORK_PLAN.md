@@ -166,9 +166,16 @@ Ground rules from `AGENTS.md`/`CONTRIBUTING.md` that bind every step:
 
 ## F. Operator validation runbook (deferred; needs the 2x3090/EPYC rig)
 
+First field results from the operator's rig are recorded in section G below (2026-12-18);
+F1/F3 are partially covered by them, F2 and F4 remain open.
+
 - [ ] F1. Phase 0-style micro-measurements: AVX2 CPU pairs/s per format (IQ3_XXS, Q5_K_XL) at
       1-16 columns/expert; `transferred_bytes` per prompt token; span/copy timing. Recompute T*
       and the makespan bound; confirm the feature is armed at all on this box (expected x ~ 0.1-0.3).
+      (Partly covered by G: the feature arms, `auto` throttles to ~4-6% of missing experts at
+      4,096-token width. The direct pairs/s microbenchmark at 1-16 columns/expert still awaits;
+      the debug lines bound the rate at ~8-13k pairs/s mid-model at chunk 1024, and show the
+      small-share time is fixed-overhead-bound, not kernel-bound (G, H1).)
 - [ ] F2. Numerics: fixed-share run-to-run reproducibility; `device` vs `host` expected to differ
       under V2 (assert the difference so the claim is not silently reintroduced); greedy-token
       A/B within the near-tie band; `--quick` perplexity A/B on the standard corpora.
@@ -176,7 +183,96 @@ Ground rules from `AGENTS.md`/`CONTRIBUTING.md` that bind every step:
       experts, partial cache, and disk; D2H/H2D bytes per prompt token; confirm the share
       self-disables above T*; thread sweep (`--expert-cpu-threads`); pipeline-stage behavior
       (`--devices 0,1`).
+      (Partly covered by G at one prompt width (7,072) with the partial cache. Still open:
+      the width sweep, disk residency, the thread sweep, and an attribution-grade off-vs-auto
+      comparison -- G explains the confound in the first comparison.)
 - [ ] F4. Golden updates for the V2 contract and doc updates with measured numbers.
+
+## G. Field results — operator rig, 2026-12-18 (qwen3.8-flash-next, 2x RTX 3090, EPYC AVX2)
+
+Setup: `--expert-residency host` (partial cache: ~250-260 of 512 experts per layer resident,
+~3.8 MiB per expert-layer), `--devices 0,1`, `--max-concurrency 2`, int8 KV with host+disk
+cache tiers. `--expert-prefill-cpu-share` off / 0.25 / 0.5 / auto; `--prefill-chunk` default
+1024 and 4096. Cold prompt = 7,072 tokens, prefix cache 0%. Sources: the request JSONL
+(`timings_seconds.ttft`, the `experts` object on `throughput` events) and the per-layer debug
+lines. This validates the first real-hardware behavior of several F-section items.
+
+Measured (TTFT, and prefill tok/s over computed prompt tokens):
+
+| Config | TTFT | tok/s |
+|---|---:|---:|
+| chunk 1024, fixed 0.25 | 15.46 s | 457 |
+| chunk 1024, fixed 0.5 | 13.53 s | 523 |
+| chunk 4096, share off (single sample) | 9.31 s | 759 |
+| chunk 4096, auto, request 1 (auto still cold, share=0 by design) | 9.02 s | 784 |
+| chunk 4096, auto, requests 2-4 | 8.18 / 8.06 / 8.00 s | ~884 |
+
+Findings:
+
+1. **Mechanics validated on hardware.** The share arms, takes fewest-pair experts first,
+   compacts products, and stays byte-positive: at 4096 width `auto` avoided 45-90 MiB of
+   expert copies per layer-chunk for ~2-7 MiB D2H + ~0.1-0.4 MiB H2D (run totals: D2H 1.92 GB,
+   H2D 0.09 GB). The planner self-throttled to ~4-6% of missing experts (13-24 of ~290 per
+   layer) -- the makespan/CPU-ceiling rules, not a fixed fraction.
+2. **Chunk width is the larger lever.** `--prefill-chunk 4096` alone moved the off run to
+   759 tok/s vs 523 at chunk 1024 with fixed 0.5: wider calls amortize each layer's missing
+   set over more tokens per copy. Keep it as the operating default on this rig.
+3. **Fixed shares mis-price the CPU.** At chunk 1024 the layer wall tracked the CPU ms line
+   for line (~8-13k pairs/s mid-model): the CPU was the critical path and the fixed 0.5 share
+   oversupplied it. `auto` balances instead; that is the intended operating mode here.
+4. **The off-vs-auto delta is NOT yet attribution-grade.** The off baseline is a single
+   request, while auto's requests 2-4 also saw the expert cache warm across repeats (hit rate
+   41% -> 66% over the file), and auto's request 1 (-3% vs off) ran with share 0 by the cold-
+   start rule. Expect the true share contribution in the +3-8% band pending the protocol in
+   note 6; do not bank +16%.
+5. **Small shares are fixed-overhead-bound, not compute-bound.** The debug times are bimodal:
+   a call whose CPU experts fall in one window reports 3-6 ms; the same pair count scattered
+   over several windows reports 35-50 ms -- roughly 8-10 ms of per-busy-window fixed cost
+   (D2H sync, per-window job rebuild/reallocation, pool dispatch), while the real products are
+   microseconds. Tracked as H1; diagnosed in H1's note: not per-window CPU work, but a single
+   wait behind the GPU's round expert copies on the shared copy stream once a third busy window
+   is needed.
+6. **Open protocol for a clean attribution** (next campaign on this rig): same cold prompts,
+   5 requests with share off and 5 with `auto` (fresh or rotated prompts to keep the prefix
+   cache out), compare request 2+ against request 2+, and log `--log-level debug` so the
+   per-layer wall-vs-CPU-ms balance is readable; then one `auto` repeat of the 112K-token
+   cold prompt from the field session (452 tok/s at chunk 1024, off) with chunk 4096.
+
+## H. Follow-up open item: the prompt share's fixed per-window CPU overhead
+
+- [ ] H1. Investigate and reduce the ~8-10 ms per-busy-window fixed cost found in G.5 (it
+      dominates the CPU time at the small shares `auto` picks at 4,096-token width, so the
+      share's saved copies are paid back by CPU sync). Candidates, in rough order of expected
+      effect, all inside the prompt-window path of `expert_misses.cu` / the CPU drivers:
+      (a) one contiguous D2H gather of the busy tokens instead of whole-plane copies per busy
+          window (the real per-token A3 filter), (b) reuse of per-window job and per-expert
+          activation buffers across windows and calls (the implementer flagged the rebuild
+          churn), (c) issue all busy windows' D2H copies up front and wait once instead of
+          sync-per-window, (d) skip windows between busy windows without touching events.
+      Acceptance: at a ~5% share at 4,096-token width, the per-layer CPU ms in the debug line
+      approaches the product work (target: busy-window overhead under ~1 ms/window), and the
+      attribution protocol in G.6 shows the share's true sign and size on this rig; if the
+      overhead was masking a real gain, re-measure the share ceiling (`auto` should take more
+      experts for the same makespan).
+      Diagnosis (2026-12-18, code + stdout debug lines + request log): the bimodal 1-3/4-6 ms vs
+      30-50 ms calls are not per-window CPU work. Calls needing at most two busy windows are fast
+      (the two ping-pong window copies are enqueued before `issue()`); a third busy window's D2H
+      copy was enqueued on `rank.copies` after `issue()` had queued every GPU round's H2D expert
+      copies and their `round_free` waits on that same in-order stream, so the host's wait for
+      its event blocked until the layer's GPU copy cascade (missing experts x ~3.8 MiB at ~24 GB/s)
+      drained. A least-squares fit of the 512-token chunk's slow layers (37 of 48) gives
+      ms = 2.3 + 0.161 x missing experts (0.161 ms/expert = 3.8 MiB at ~24 GB/s), independent of
+      the CPU expert/pair count; the request log's `transferred_bytes` (50.8-52.6 GB per 4096-token
+      chunk, ~1.1 GB per layer) matches. Because `compute_prompt_windows` returned its whole wall
+      time to `prompt_split.computed`, those stall samples also inflated the planner's CPU line
+      and `auto` throttled the share to a few experts. Fixed in tree: window D2H copies and events
+      use a dedicated per-rank `window_copies` stream; the planner receives only the CPU product
+      phases' time (the debug line reports `X ms CPU (Y ms wall)`); per-window jobs/activation
+      buffers persist across windows and calls; only tokens routed to CPU experts are quantized;
+      the CPU pool spins during a prompt-wide CPU call; and `cpu_count_prompt` prices each
+      candidate split's actual busy-window D2H bytes (`ExpertSplit::prompt_d2h_suffix`).
+      Remaining: the operator's rig re-measurement and G.6 attribution protocol; per-window (a)
+      token gather and per-token filtering remain open if the re-measured overhead warrants it.
 
 ---
 

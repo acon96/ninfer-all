@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 namespace ninfer {
@@ -69,10 +70,14 @@ std::size_t ExpertSplit::cpu_count(std::span<const int> pairs, double megabytes,
 
 std::size_t ExpertSplit::cpu_count_prompt(std::span<const int> pairs, double megabytes,
                                           std::uint32_t tokens, int hidden,
-                                          std::size_t gpu_least) {
+                                          std::size_t gpu_least,
+                                          std::span<const double> d2h_megabytes) {
     constexpr std::uint32_t kProbe = 8;
     constexpr double kCpuMargin   = 2.0; // T_CPU may not exceed T_GPU by more than this
     const std::size_t n = pairs.size();
+    if (!d2h_megabytes.empty() && d2h_megabytes.size() != n + 1) {
+        throw std::invalid_argument("expert split: D2H megabytes need a value for each suffix");
+    }
     if (n <= gpu_least) { return 0; }
     std::vector<double> work(n + 1, 0.0);  // the CPU's work on experts [g, n)
     std::vector<int> call_pairs(n + 1, 0); // their pairs in the call
@@ -80,16 +85,18 @@ std::size_t ExpertSplit::cpu_count_prompt(std::span<const int> pairs, double meg
         work[i]       = work[i + 1] + cpu_work(megabytes, pairs[i]);
         call_pairs[i] = call_pairs[i + 1] + pairs[i];
     }
-    // The call's D2H activations (its whole input plane) and the CPU's products' H2D at full
-    // share, megabytes: the product traffic scales with the candidate's pairs.
-    const double d2h = double(tokens) * double(hidden) * 2 / 1e6;
-    std::size_t gpu  = n;
-    double soonest   = copy_.at(double(n) * megabytes);
+    // The call's D2H activations (the busy windows' planes, or the whole input plane without a
+    // suffix table) and the CPU's products' H2D at full share, megabytes: the product traffic
+    // scales with the candidate's pairs.
+    const double full_d2h = double(tokens) * double(hidden) * 2 / 1e6;
+    std::size_t gpu       = n;
+    double soonest        = copy_.at(double(n) * megabytes);
     // Whether any split passed the byte ceiling: the eight-call probe refits a stale CPU line but
     // never overrides the ceiling -- above the byte threshold the share stays off, as documented.
     bool any_paid = false;
     for (std::size_t g = n; g-- > gpu_least;) {
         const std::size_t cpu  = n - g;
+        const double d2h       = d2h_megabytes.empty() ? full_d2h : d2h_megabytes[g];
         const double traffic   = d2h + double(call_pairs[g]) * double(hidden) * 4 / 1e6;
         // The byte ceiling: the CPU's experts must save at least the traffic they add.
         if (double(cpu) * megabytes * 1e6 < traffic * 1e6) { continue; }
@@ -116,6 +123,40 @@ std::size_t ExpertSplit::cpu_count_prompt(std::span<const int> pairs, double meg
 
 std::uint32_t ExpertSplit::prompt_pair_rows(std::uint64_t product_bytes, std::uint32_t row_bytes) {
     return row_bytes == 0 ? 0 : std::uint32_t(product_bytes / row_bytes);
+}
+
+std::vector<double> ExpertSplit::prompt_d2h_suffix(
+    std::span<const std::uint32_t> offsets, std::span<const std::int32_t> tokens_of_experts,
+    std::uint32_t tokens, std::uint32_t window, int hidden) {
+    if (offsets.empty() || offsets.back() != tokens_of_experts.size() || tokens == 0 ||
+        window == 0 || hidden <= 0) {
+        throw std::invalid_argument("expert split: invalid prompt window D2H input");
+    }
+    for (std::size_t i = 1; i < offsets.size(); ++i) {
+        if (offsets[i] < offsets[i - 1]) {
+            throw std::invalid_argument("expert split: unsorted prompt D2H offsets");
+        }
+    }
+    const std::size_t n       = offsets.size() - 1;
+    const std::uint32_t count = (tokens + window - 1) / window;
+    std::vector<std::uint8_t> busy(std::size_t(count), 0);
+    std::vector<double> d2h(n + 1, 0.0);
+    double transferred = 0.0;
+    for (std::size_t i = n; i-- > 0;) {
+        for (std::uint32_t at = offsets[i]; at < offsets[i + 1]; ++at) {
+            const std::int32_t token = tokens_of_experts[std::size_t(at)];
+            if (token < 0 || std::uint32_t(token) >= tokens) {
+                throw std::invalid_argument("expert split: prompt D2H token outside the call");
+            }
+            const std::uint32_t w = std::uint32_t(token) / window;
+            if (busy[std::size_t(w)] != 0) { continue; }
+            busy[std::size_t(w)] = 1;
+            const std::uint32_t w1 = std::min(tokens, (w + 1) * window);
+            transferred += double(w1 - w * window) * double(hidden) * 2 / 1e6;
+        }
+        d2h[i] = transferred;
+    }
+    return d2h;
 }
 
 std::size_t ExpertSplit::cap_prompt_pairs(std::span<const int> uses, std::size_t cpu_count,
