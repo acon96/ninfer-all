@@ -39,10 +39,15 @@ this retained benchmark. An Op-scoped Linear qualification uses this benchmark d
 not load an artifact or invoke the target, Program, Engine, or round benchmarks documented
 elsewhere in this file.
 
-Build the benchmark and measure one exact production point:
+Build the benchmark and measure one exact production point. The microbenchmarks are programs in one
+`ninfer_benches` executable, which a configuration builds only with `NINFER_BUILD_BENCHMARKS=ON`
+(`./scripts/build.sh --benchmarks`, or the `dev` preset); the product throughput tool `ninfer_bench`
+is its own executable that every configuration builds:
 
 ```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNINFER_BUILD_BENCHMARKS=ON
 cmake --build build --parallel --target ninfer_benches
+./build/bench/ninfer_benches --list
 ./build/bench/ninfer_benches ninfer_linear_bench \
   --qtype q4 --policy a16 --n 4096 --k 5120 --t 8
 ./build/bench/ninfer_benches ninfer_linear_bench \

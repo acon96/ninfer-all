@@ -34,8 +34,11 @@ lives in `cmake/NinferBenchmarks.cmake`. Every microbenchmark is a program in th
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNINFER_BUILD_BENCHMARKS=ON
-cmake --build build -j --target ninfer_bench
+cmake --build build -j --target ninfer_bench ninfer_benches
 ```
+
+Without that option the tree configures the product tools only, so `ninfer_benches` is not a target
+and `scripts/build.sh` builds just `ninfer_bench` unless given `--benchmarks`.
 
 The `dev` configure preset also enables all benchmarks, alongside products and tests; see
 [Build system](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html) for presets and dependencies. Tests use a
