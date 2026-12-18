@@ -274,6 +274,36 @@ Findings:
       Remaining: the operator's rig re-measurement and G.6 attribution protocol; per-window (a)
       token gather and per-token filtering remain open if the re-measured overhead warrants it.
 
+- [x] H2. Probe the CPU jobs' weight traffic before restructuring them (in tree 2026-12-18).
+      The 4096-token debug lines fit `ms = 4.6 + 32.6 us x pairs` while pairs per CPU expert runs
+      2.8-6.2 across chunk widths, so the CPU pays a full 3.81 MiB expert weight read per pair at
+      ~122-134 GB/s: the window loop builds one job per expert per busy window, and the matrix
+      kernel reads that expert's whole gate, up and down once per job whatever its row count. The
+      cheap probe widens the window instead of restructuring. `ExpertSplit::clamp_prefill_window`
+      now bounds 16..4096 tokens (default 64) and `NINFER_PREFILL_CPU_WINDOW` forces a width for A/B
+      runs, so a width at or above the prompt chunk leaves one window per call, hence one job per
+      expert holding all its pairs and one weight read. Each expert's own activation buffer now
+      follows its own row count (grown on demand through `GgufCpuActivation::fit`) instead of the
+      window width, which keeps host memory proportional to the call's pairs rather than to window x
+      experts (a 4096-token window over ~140 CPU experts would otherwise hold ~20-35 MB of
+      activation per expert, several GB a rank; the call's one shared quantized plane adds ~16 MB per
+      format at that width, and the pinned window pair 42 MiB a rank). The prompt debug line names
+      the busy window count
+      with the pairs, so `1 window of 4096` is the wide shape and 64 the default.
+      Run on the rig with debug logs, otherwise the operator's server line unchanged:
+      `NINFER_PREFILL_CPU_WINDOW=4096 ninfer-serve ... --expert-prefill-cpu-share auto`, and compare
+      the 4096-token lines with the 64-token run.
+      Expected from the fits: CPU ms per layer at 4096 tokens falls from ~32 ms to ~7-10 ms (139
+      experts x 3.81 MiB = 0.53 GB instead of ~3.0 GB); D2H stays one plane per layer (20 MiB);
+      `auto` then takes a much larger share for the same makespan (pin `0.7` to read the ceiling at
+      once, as `auto` needs several calls to refit its CPU line); chunk-4096 prefill should leave
+      1.5k tok/s upward. If the CPU line does not fall, the per-pair cost is not weight bandwidth:
+      keep the 64-token window, record that here, and do not restructure on this hypothesis.
+      Verified in tree: the window bounds and their expert-major D2H accounting are tested with
+      `ninfer_expert_split_test` (compile-time bound assertions, the one-plane and two-plane
+      accounts), and `expert_misses.cu` compiles through the host CUDA shim with -Werror. The probe's
+      measured effect awaits the operator's rig.
+
 ---
 
 ## Execution order and fan-out

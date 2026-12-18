@@ -68,6 +68,22 @@ public:
     [[nodiscard]] static std::vector<double> prompt_d2h_suffix(
         std::span<const std::uint32_t> offsets, std::span<const std::int32_t> tokens_of_experts,
         std::uint32_t tokens, std::uint32_t window, int hidden);
+    // The prompt share's activation window, tokens: the built-in, the narrowest worth its dispatch,
+    // and the widest one may ask for. The width bounds the two BF16 planes a rank pins (twice the
+    // width at the widest product: 4096 caps them at 40 MiB) and how many of one expert's pairs
+    // compute in one job -- an expert's weights cross the memory controllers once per window it
+    // takes a token in, so one window for the whole call is the shape where they cross once.
+    static constexpr std::uint32_t kPrefillWindowDefault = 64;
+    static constexpr std::uint32_t kPrefillWindowMin     = 16;
+    static constexpr std::uint32_t kPrefillWindowMax     = 4096;
+    // The window a request takes: 0 gives the built-in, a width outside the bounds gives the nearer
+    // bound.
+    [[nodiscard]] static constexpr std::uint32_t clamp_prefill_window(
+        std::uint32_t requested) noexcept {
+        if (requested == 0) { return kPrefillWindowDefault; }
+        if (requested < kPrefillWindowMin) { return kPrefillWindowMin; }
+        return requested > kPrefillWindowMax ? kPrefillWindowMax : requested;
+    }
     // The compacted product rows a prompt share's buffer holds: `product_bytes` of it over the
     // bytes one FP32 product row takes, floored. The call's products fit the buffer or the share
     // gives way (cap_prompt_pairs).

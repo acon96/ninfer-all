@@ -266,6 +266,48 @@ void prompt_window_d2h_accounting() {
     }
 }
 
+// The prompt window's bounds and what the widest one means: a window as wide as the call is the
+// expert-major shape (one job per expert, its weights read once), and its activation table charges
+// every non-empty suffix the call's one plane.
+void prefill_window_bounds() {
+    static_assert(ExpertSplit::clamp_prefill_window(0) == ExpertSplit::kPrefillWindowDefault,
+                  "0 keeps the built-in window");
+    static_assert(ExpertSplit::clamp_prefill_window(1) == ExpertSplit::kPrefillWindowMin &&
+                      ExpertSplit::clamp_prefill_window(ExpertSplit::kPrefillWindowMin - 1) ==
+                          ExpertSplit::kPrefillWindowMin,
+                  "a narrower window gives the narrowest worth its dispatch");
+    static_assert(ExpertSplit::clamp_prefill_window(ExpertSplit::kPrefillWindowMax + 1) ==
+                      ExpertSplit::kPrefillWindowMax,
+                  "a wider window gives the widest the planes bound");
+    check(ExpertSplit::clamp_prefill_window(1u << 20) == ExpertSplit::kPrefillWindowMax,
+          "a stray huge window is clamped, not allocated");
+    check(ExpertSplit::clamp_prefill_window(37) == 37 &&
+              ExpertSplit::clamp_prefill_window(ExpertSplit::kPrefillWindowMin) ==
+                  ExpertSplit::kPrefillWindowMin &&
+              ExpertSplit::clamp_prefill_window(ExpertSplit::kPrefillWindowMax) ==
+                  ExpertSplit::kPrefillWindowMax,
+          "a window in the bounds is the window");
+    // The planes a rank pins, twice the width at the widest product, stay bounded by the clamp.
+    check(2.0 * double(ExpertSplit::clamp_prefill_window(1u << 30)) * 2560.0 * 2.0 < 64e6,
+          "the widest window pins under 64 MB a rank");
+
+    // One window for the whole call: every expert's pairs are one job, and each non-empty suffix
+    // pays the call's single plane -- no window multiplier.
+    const std::uint32_t offsets[] = {0, 3, 5, 6};
+    const std::int32_t tokens[]   = {0, 500, 900, 10, 1023, 600};
+    const auto whole = ExpertSplit::prompt_d2h_suffix(offsets, tokens, 1024, 1024, 2560);
+    const double plane = 1024.0 * 2560.0 * 2.0 / 1e6;
+    auto near = [](double a, double b) { return std::abs(a - b) < 1e-12; };
+    check(near(whole[3], 0.0) && near(whole[2], plane) && near(whole[1], plane) &&
+              near(whole[0], plane),
+          "a window as wide as the call charges its one plane once");
+    // The same experts over windows of 512: the least-paired expert alone touches one of the two
+    // planes, the rest touch both -- the multiplier a wide window removes.
+    const auto split = ExpertSplit::prompt_d2h_suffix(offsets, tokens, 1024, 512, 2560);
+    check(near(split[2], plane / 2.0) && near(split[1], plane) && near(split[0], plane),
+          "a narrower window charges the planes its tokens touch");
+}
+
 // The planner's CPU line must come from CPU work, not from the copy waits that used to be
 // sampled into it: with clean samples matching the line, a field-shaped call keeps a large share
 // (~28% of 290 missing experts); stall-inflated samples shrink the share well below it.
@@ -361,6 +403,7 @@ int main() {
         makespan_balance_picks();
         edges_and_oracle_grid();
         prompt_window_d2h_accounting();
+        prefill_window_bounds();
         clean_cpu_samples_keep_the_share();
         product_cap_arithmetic();
     } catch (const std::exception& e) {
