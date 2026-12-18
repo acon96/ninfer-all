@@ -203,7 +203,10 @@ per layer call, while its host cache counts routed pairs. Compare hit fractions 
 For the Flash-Next family, `cache_grown_bytes` and `cache_released_bytes` count elastic mappings
 and unmaps. With staged GGUF host experts, `miss_requests` counts calls to the miss service.
 `miss_service_ns` sums host service time, including the buffered reads measured by `miss_read_ns`.
-`miss_read_bytes` counts those reads. `cache_read_bytes` counts separate buffered reads into the
+`miss_read_bytes` counts those reads. `prompt_d2h_bytes` and `prompt_h2d_bytes` count the
+activations a single-chunk prompt's CPU-computed experts took to the host and their compacted
+products back ([the prompt-width share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-prompt-width-share));
+zero unless `--expert-prefill-cpu-share` runs them. `cache_read_bytes` counts separate buffered reads into the
 cache and prompt transfer ring. The OS page cache can serve either. These byte counts exclude
 direct I/O. Host service can overlap GPU computation. Other paths report zero for counters they
 do not collect.

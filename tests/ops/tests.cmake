@@ -233,6 +233,11 @@ ninfer_add_op_test(ninfer_fixed_point_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fixed_point.cu"
   LIBRARIES ninfer_ops)
 
+# The merge's order-independence across prompt-share token windows and compacted products: the
+# FP64 reference comparison runs on the host, no device needed.
+ninfer_add_op_test(ninfer_fixed_point_windows_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fixed_point_windows.cpp")
+
 # The warp MMA helpers every tensor-core kernel builds on, through the PTX fragment layouts: native
 # instructions on sm_8x and newer, the Turing implementations on sm_75.
 ninfer_add_op_test(ninfer_mma_fragments_test

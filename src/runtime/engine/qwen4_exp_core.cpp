@@ -253,6 +253,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                          options.hybrid_experts.mapped_misses ||
                          options.hybrid_experts.tail_skip_rank != 0 ||
                          options.hybrid_experts.prefill_buffers != 0 ||
+                         options.hybrid_experts.prefill_cpu_share ||
+                         options.hybrid_experts.prefill_cpu_balance ||
                          options.hybrid_experts.adaptive_cache ||
                          options.hybrid_experts.route_bias != 0 ||
                          !options.hybrid_experts.routing_profile.empty() ||
@@ -554,6 +556,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // The controller of --adaptive-mtp picks each round's steps once the host has the run.
     executor.follow_drafts            = speculative.mtp_policy != MtpDraftPolicy::Adaptive;
     executor.hybrid_experts = options.hybrid_experts;
+    executor.diagnostic     = options.diagnostic_observer;
     if (options.hybrid_experts.token_alpha) {
         executor.normalization_top = static_cast<std::int32_t>(text.num_experts_per_tok);
     }
@@ -938,6 +941,16 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: the CPU computes missing experts (%s; %s)", family.c_str(),
                            cpu.c_str(), share.c_str());
+    }
+    if (options.hybrid_experts.prefill_cpu_share || options.hybrid_experts.prefill_cpu_balance) {
+        const std::string share =
+            options.hybrid_experts.prefill_cpu_balance
+                ? std::string("auto, split by measured CPU and bus times")
+                : std::to_string(*options.hybrid_experts.prefill_cpu_share) + " of them";
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: the CPU computes a share of single-chunk prompts' missing "
+                           "experts (%s); the prompt's last bits may differ from a share-off run",
+                           family.c_str(), share.c_str());
     }
     if (drafts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1757,6 +1770,8 @@ struct Qwen4ExpCore::Impl {
                                            .miss_service_ns      = cache.miss_service_ns,
                                            .miss_read_bytes      = cache.miss_read_bytes,
                                            .miss_read_ns         = cache.miss_read_ns,
+                                           .prompt_d2h_bytes     = cache.prompt_d2h_bytes,
+                                           .prompt_h2d_bytes     = cache.prompt_h2d_bytes,
                                            .cache_read_bytes     = cache.cache_read_bytes,
                                            .cache_grown_bytes    = cache.cache_grown_bytes,
                                            .cache_released_bytes = cache.cache_released_bytes};

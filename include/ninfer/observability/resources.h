@@ -180,6 +180,11 @@ struct ExpertResidencyStats {
     std::uint64_t miss_service_ns      = 0;
     std::uint64_t miss_read_bytes      = 0;
     std::uint64_t miss_read_ns         = 0;
+    // Flash-Next GGUF prompt-width share (--expert-prefill-cpu-share): the activation bytes the
+    // CPU's prompts copied to the host and their compacted products copied back; compare them
+    // against the expert copies saved (transferred_bytes) per prompt.
+    std::uint64_t prompt_d2h_bytes     = 0;
+    std::uint64_t prompt_h2d_bytes     = 0;
     std::uint64_t cache_read_bytes     = 0;
     std::uint64_t cache_grown_bytes    = 0;
     std::uint64_t cache_released_bytes = 0;

@@ -74,6 +74,9 @@ struct ExpertCacheStats {
     std::uint32_t slots        = 0;
     std::uint64_t cpu_routes   = 0; // native hybrid: routed (token, expert) pairs computed on CPU
     std::uint64_t dma_routes   = 0; // native hybrid: uncached pairs staged to GPU slots
+    // Flash-Next GGUF prompt-width share: activation bytes copied to the host and compacted
+    // product bytes copied back for single-chunk prompts' wide calls.
+    std::uint64_t prompt_d2h_bytes = 0, prompt_h2d_bytes = 0;
     // Flash-Next GGUF. Buffered reads in miss service and in the cache/prompt
     // ring are disjoint. Service time includes those misses' reads.
     std::uint64_t miss_requests        = 0;

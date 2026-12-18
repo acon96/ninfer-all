@@ -287,7 +287,8 @@ A cap of one chunk gives the shortest scheduling interval.
 
 The [Flash-Next guide](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#run) applies: one GPU with every expert, the experts
 in pinned host memory with a device cache (`--expert-residency host`) or in the artifact's files
-(`--expert-residency disk`), a CPU share of misses for host experts (`--expert-dma-share`), MTP
+(`--expert-residency disk`), a CPU share of misses for host experts (`--expert-dma-share`), a CPU
+share of single-chunk prompts' misses (`--expert-prefill-cpu-share`, off by default), MTP
 drafting (`--spec mtp`), pipeline stages (`--devices`) and tensor parallelism (`--tensor-parallel`:
 Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every Flash-Next
 `--kv-dtype`, one to 64 concurrent requests, the context cache, and images through the Vision

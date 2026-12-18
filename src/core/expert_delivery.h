@@ -52,12 +52,19 @@ class CpuSpinPool;
 // A family's CPU products of the routed experts a call leaves to the CPU: computed from the
 // experts' stored bytes in host memory for the call's inputs that begin() copied to the host, into
 // the products the family's second stage adds after await(). They reproduce the GPU's products bit
-// for bit, so how a call splits its misses never changes a result.
+// for bit, so how a call splits its misses never changes a result. A family that serves prompt
+// width (prompt_windowed()) computes its windows on the vector arithmetic instead: those products
+// may differ from the GPU's in their last bits, and a fixed share stays reproducible run to run
+// while a fitted one may not.
 class ExpertCpuProducts {
 public:
     virtual ~ExpertCpuProducts() = default;
     // Whether the CPU computes `layer`'s experts.
     [[nodiscard]] virtual bool supports(std::size_t layer) const = 0;
+    // Whether compute_window() serves the family's products in token windows with compacted
+    // products (ExpertCpuOptions::prompt_window). False (the default): the family serves whole
+    // calls through compute() only, and a delivery leaves a prompt-width call's misses to the GPU.
+    [[nodiscard]] virtual bool prompt_windowed() const { return false; }
     struct Work {
         std::size_t layer = 0;
         std::span<const std::int32_t> experts; // the CPU's experts, each listed once
@@ -67,6 +74,12 @@ public:
         const std::byte* inputs = nullptr; // the device inputs begin() copied, in order
         std::byte* products     = nullptr; // ExpertCpuOptions::product_bytes
         CpuSpinPool* pool       = nullptr; // the service thread and its pinned workers
+        // compute_window() only: the call's tokens [token_begin, token_end) this window serves,
+        // and the scatter map of its compacted products -- product row i of the window's CPU-pair
+        // ordinal is the product of the call's pair scatter[i] (an index into the call's ids).
+        // Empty in compute()'s whole-call Work, whose products are pair-indexed as today.
+        std::int32_t token_begin = 0, token_end = 0;
+        std::span<const std::int32_t> scatter;
     };
 
     struct Done {
@@ -79,6 +92,17 @@ public:
     // Writes the products of the pairs routed to work.experts. Runs on the delivery's service
     // thread, after the call's copies are issued.
     virtual Done compute(const Work& work) = 0;
+    // One prompt-width window (prompt_windowed()): the products of work.experts' pairs of the
+    // window's tokens [work.token_begin, work.token_end), written compactly into work.products --
+    // row i of the window's CPU-pair ordinal for pair work.scatter[i] -- so a family's second
+    // stage adds them through the scatter map into its fixed-point sum, which integer addition
+    // keeps independent of the window order. work.inputs points at the window's first token's
+    // input. Runs on the delivery's service thread like compute(). Unsupported without
+    // prompt_windowed().
+    virtual Done compute_window(const Work& work) {
+        (void)work;
+        return {};
+    }
 };
 
 struct ExpertCpuOptions {
@@ -87,6 +111,13 @@ struct ExpertCpuOptions {
     double share = 0;          // the share of a call's missing experts the CPU computes
     bool balance = false;      // instead, the split whose copies and products end soonest
     std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
+    // Prompt width: tokens of one window a prompt-wide call's CPU jobs take (a family whose
+    // products are prompt_windowed()), bounding the D2H input slice, the quantized activations
+    // and the compacted products of a window. 0 (the default): no prompt-width share -- calls
+    // wider than the family's whole-call limit leave every miss to the GPU. The product buffer
+    // holds the call's compacted products: product_bytes must cover the share's pairs x the
+    // product width x 4.
+    std::uint32_t prompt_window = 0;
 };
 
 struct ExpertDeliveryOptions {

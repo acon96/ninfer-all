@@ -30,6 +30,14 @@ inline constexpr const char* kHybridExpertHelp =
     "                                and DeepSeek-V4.1 calls of more than 8 tokens, and\n"
     "                                Qwen3.5/3.6 calls routed to half the experts or more,\n"
     "                                always use the GPU\n"
+    "  --expert-prefill-cpu-share auto|0..1\n"
+    "                                GGUF host experts (Qwen3.8-Flash-Next, Qwen4-35B-A3B):\n"
+    "                                share of a single-chunk prompt's wide call's missing\n"
+    "                                experts the CPU computes while the prompt runs (the CPU's\n"
+    "                                vector arithmetic: the prompt's last bits may differ from\n"
+    "                                a share-off run; a fixed share is reproducible run to run,\n"
+    "                                auto is not). Off by default; auto fits the split to\n"
+    "                                measured CPU and bus times\n"
     "  --expert-cpu-threads N        CPU workers, 1..256 (default follows usable cores\n"
     "                                and quota). Windows caps this at allowed cores\n"
     "  --expert-profile FILE         fill the expert cache from recorded counts (default:\n"
@@ -93,6 +101,20 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
             throw std::invalid_argument("--expert-dma-share takes a finite value in 0..1 or auto");
         }
         out.dma_share = share;
+    } else if (option == "--expert-prefill-cpu-share") {
+        const std::string text(value());
+        if (text == "auto") {
+            out.prefill_cpu_balance = true;
+            return true;
+        }
+        float share = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), share);
+        if (error != std::errc{} || end != text.data() + text.size() ||
+            !std::isfinite(share) || share < 0 || share > 1) {
+            throw std::invalid_argument(
+                "--expert-prefill-cpu-share takes a finite value in 0..1 or auto");
+        }
+        out.prefill_cpu_share = share;
     } else if (option == "--expert-cpu-threads") {
         const std::string text(value());
         std::uint32_t threads = 0;

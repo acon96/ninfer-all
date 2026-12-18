@@ -1598,6 +1598,11 @@ struct Executor::Impl {
     // the cache lacks as a verification does, instead of taking the slot pool back from the cache
     // and copying every routed expert the cache lacks into it.
     std::uint32_t prompt_miss_tokens = 0;
+    // --expert-prefill-cpu-share on: a prompt chunk takes the misses' CPU share when its span is
+    // the chunk alone (span_lone) or runs without spans; a multi-chunk span's chunks keep the slot
+    // pool, whose per-span copies the per-chunk share would waste (design Phase 2, E4).
+    bool prefill_share = false;
+    bool span_lone     = true; // the current span is its own single chunk (or no spans run)
     // Each expert layer's routes of the current pass, [layer][K * prefill_chunk] in one block per
     // rank (a stage's layers are consecutive), so one copy brings a rank's text layers home.
     std::vector<DeviceBuffer> route_blocks; // by rank
@@ -2052,6 +2057,13 @@ struct Executor::Impl {
         if (options.hybrid_experts.prefill_buffers != 0 &&
             (residency != ExpertResidency::Host || native_host)) {
             throw std::invalid_argument("--expert-prefill-buffers needs GGUF host experts");
+        }
+        if ((options.hybrid_experts.prefill_cpu_share ||
+             options.hybrid_experts.prefill_cpu_balance) &&
+            (residency != ExpertResidency::Host || native_host ||
+             options.hybrid_experts.mapped_misses)) {
+            throw std::invalid_argument(
+                "--expert-prefill-cpu-share needs GGUF host experts with staged misses");
         }
         const float route_bias = options.hybrid_experts.route_bias;
         if (!(route_bias >= 0 && route_bias <= 1)) {
@@ -5531,6 +5543,13 @@ struct Executor::Impl {
         MissOptions miss;
         miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
         miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
+        // The prompt share of single-chunk prompts' wide calls (--expert-prefill-cpu-share); the
+        // vector arithmetic may change the prompt's last bits (a fixed share stays reproducible).
+        miss.prefill_cpu_share = options.hybrid_experts.prefill_cpu_share
+                                     ? double(*options.hybrid_experts.prefill_cpu_share)
+                                     : 0.0;
+        miss.prefill_balance   = options.hybrid_experts.prefill_cpu_balance;
+        miss.diagnostic        = options.diagnostic;
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;
         miss.staging_bytes  = kStagingBytes;
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;
@@ -5556,8 +5575,13 @@ struct Executor::Impl {
                                                                     : joint);
         prompt_miss_tokens = !pooled                    ? options.prefill_chunk
                              : miss.tail_skip_rank != 0 ? 0
-                                                        : kMissTokens;
-        miss.token_capacity = std::max(miss_tokens, prompt_miss_tokens);
+                                                         : kMissTokens;
+        // A prompt share serves a lone chunk's call at its own width (served_by_misses); the call
+        // capacity must reach it even where pooled ranks keep the narrower prompt_miss_tokens.
+        prefill_share = options.hybrid_experts.prefill_cpu_share ||
+                        options.hybrid_experts.prefill_cpu_balance;
+        miss.token_capacity =
+            std::max(miss_tokens, prefill_share ? options.prefill_chunk : prompt_miss_tokens);
         misses              = std::make_unique<ExpertMisses>(
             device, std::move(out),
             stream || expert_files ? model.files() : std::vector<std::filesystem::path>{}, miss,
@@ -9420,7 +9444,8 @@ struct Executor::Impl {
     // instead. Either way a call past kVectorTokens takes the matrix kernel, as over device banks.
     [[nodiscard]] bool served_by_misses(std::int32_t t) const {
         return misses && (t <= kVectorTokens || (verifying && std::uint32_t(t) <= miss_tokens) ||
-                          std::uint32_t(t) <= prompt_miss_tokens);
+                          std::uint32_t(t) <= prompt_miss_tokens ||
+                          (prefill_share && span_lone));
     }
 
     // Whether a prompt chunk of `t` tokens takes the staged misses rather than the slot pool.
@@ -10053,6 +10078,7 @@ struct Executor::Impl {
                   std::span<const char> wanted, std::uint32_t logit_rows,
                   const SequenceState* hinted, std::span<const std::int32_t> next,
                   SpanCut cut = {}, const ScoreRows& score = {}) {
+        span_lone = chunks.size() == 1;
         const std::size_t n = chunks.back().at + std::size_t(chunks.back().count);
         if (cut.state != nullptr) {
             if (cut.chunk == 0 || cut.chunk >= chunks.size() ||
@@ -13892,6 +13918,8 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
         const auto staged = impl_->misses->stats();
         out.cpu_routes += staged.cpu_pairs;
         out.copied_bytes += staged.staged_bytes;
+        out.prompt_d2h_bytes += staged.prompt_d2h_bytes;
+        out.prompt_h2d_bytes += staged.prompt_h2d_bytes;
         out.miss_requests   = staged.requests;
         out.miss_service_ns = std::uint64_t(staged.service_seconds * 1e9);
         out.miss_read_bytes = staged.buffered_bytes;

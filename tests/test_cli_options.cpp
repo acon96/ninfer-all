@@ -391,6 +391,29 @@ int run_tests() {
                               fixed_after.hybrid_experts.dma_share == 0.5F,
                           "CLI did not preserve an automatic hybrid DMA share");
     }
+    {
+        const auto fixed = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+            "--expert-residency", "host", "--expert-prefill-cpu-share", "0.25"});
+        const auto automatic = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+            "--expert-residency", "host", "--expert-prefill-cpu-share", "auto"});
+        const auto zero = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+            "--expert-residency", "host", "--expert-prefill-cpu-share", "0"});
+        const auto plain = parse({"ninfer-cli", "model.ninfer", "--prompt", "x"});
+        failures += check(fixed.hybrid_experts.prefill_cpu_share == 0.25F &&
+                              !fixed.hybrid_experts.prefill_cpu_balance &&
+                              automatic.hybrid_experts.prefill_cpu_balance &&
+                              !automatic.hybrid_experts.prefill_cpu_share &&
+                              zero.hybrid_experts.prefill_cpu_share == 0.0F &&
+                              !plain.hybrid_experts.prefill_cpu_share &&
+                              !plain.hybrid_experts.prefill_cpu_balance,
+                          "CLI did not preserve the prompt CPU share");
+        for (const auto* value : {"1.5", "-0.1", "abc", "0.25x", "nan", "inf"}) {
+            failures += check(rejects([&] {
+                (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                             "--expert-prefill-cpu-share", value});
+            }), "CLI accepted an invalid prompt CPU share");
+        }
+    }
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-residency",
                              "host", "--expert-host-mib", "0"}).hybrid_experts.host_bytes == 0ULL &&
                           rejects([&] {
