@@ -5,6 +5,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/expert_split.h"
 #include "core/stage_link.h"
 #include "core/growable_region.h"
 #include "core/image_blocks.h"
@@ -843,16 +844,32 @@ struct Core : Products {
             const std::vector<std::uint32_t> threads =
                 pools > 1 ? shared_pool_threads(pools, options.expert_cpu_threads)
                           : std::vector<std::uint32_t>{options.expert_cpu_threads};
-            if (dma_share < 1) {
+            const bool prompt_share_on =
+                options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance;
+            if (dma_share < 1 || prompt_share_on) {
                 const int most = std::max(kSharedTokens, narrow_tokens());
                 cpu_experts = std::make_unique<CpuExperts>(latent, width, routes, model.tiled,
                                                            bank_formats());
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
-                transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
+                // A prompt call's compacted products: the share's rows of a whole chunk, capped.
+                transport.cpu.product_bytes = std::max(
+                    CpuExperts::product_bytes(latent, most, routes),
+                    std::min<std::size_t>(std::size_t(options.prefill_chunk) * routes * latent * 2,
+                                          128ULL << 20));
                 transport.cpu.share         = 1.0 - double(dma_share);
                 transport.cpu.balance       = !options.expert_dma_share;
                 transport.cpu.threads       = threads[0];
+                if (prompt_share_on) {
+                    transport.cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
+                    transport.cpu.prompt_top_k      = std::uint32_t(routes);
+                    transport.cpu.prompt_row_bytes  = std::uint32_t(latent * 2);
+                    transport.cpu.prompt_input_stride = {std::uint32_t(latent * 2)};
+                    transport.cpu.prompt_over_tokens = std::uint32_t(most);
+                    transport.cpu.prompt_share       = options.expert_prefill_cpu_share;
+                    transport.cpu.prompt_balance     = options.expert_prefill_cpu_balance;
+                    transport.cpu.diagnostic         = options.diagnostic;
+                }
             }
             delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
                                                         transport);
@@ -860,16 +877,29 @@ struct Core : Products {
                 RankBinding bind(device, r);
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
-                if (dma_share < 1 && threads[r] != 0) {
+                if ((dma_share < 1 || prompt_share_on) && threads[r] != 0) {
                     const int most = std::max(kSharedTokens, narrow_tokens());
                     peers[r].cpu = std::make_unique<CpuExperts>(latent, width, routes, model.tiled,
                                                                 bank_formats());
                     peer.cpu.products      = peers[r].cpu.get();
                     peer.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
-                    peer.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
+                    peer.cpu.product_bytes = std::max(
+                        CpuExperts::product_bytes(latent, most, routes),
+                        std::min<std::size_t>(std::size_t(options.prefill_chunk) * routes * latent * 2,
+                                              128ULL << 20));
                     peer.cpu.share         = 1.0 - double(dma_share);
                     peer.cpu.balance       = !options.expert_dma_share;
                     peer.cpu.threads       = threads[r];
+                    if (prompt_share_on) {
+                        peer.cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
+                        peer.cpu.prompt_top_k      = std::uint32_t(routes);
+                        peer.cpu.prompt_row_bytes  = std::uint32_t(latent * 2);
+                        peer.cpu.prompt_input_stride = {std::uint32_t(latent * 2)};
+                        peer.cpu.prompt_over_tokens = std::uint32_t(most);
+                        peer.cpu.prompt_share       = options.expert_prefill_cpu_share;
+                        peer.cpu.prompt_balance     = options.expert_prefill_cpu_balance;
+                        peer.cpu.diagnostic         = options.diagnostic;
+                    }
                     // Each pool on cores of its own, the first device's first.
                     peer.cpu.first_core =
                         std::accumulate(threads.begin(), threads.begin() + std::ptrdiff_t(r), 0U);
@@ -1921,6 +1951,11 @@ struct Core : Products {
     // short prompt or the verifications of several requests then bring only the experts they route
     // to, less the CPU's share, instead of whole blocks.
     bool staged(int n) const { return narrow(n) || (n <= kSharedTokens && shares_misses()); }
+    // The prompt share (--expert-prefill-cpu-share): the CPU operands pass on every call the CPU
+    // can serve, prompt-width calls in the delivery's token windows.
+    bool prompt_share_on() const {
+        return options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance;
+    }
 
     int narrow_tokens() const { return (kernels::grouped_pairs - 1) / routes; }
 
@@ -1967,7 +2002,7 @@ struct Core : Products {
         if (delivery) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(latent, n)};
             call = delivery->begin(l.bank, held, n * routes, stream,
-                                   cpu_experts && staged(n)
+                                   cpu_experts && (staged(n) || prompt_share_on())
                                        ? std::span(&input, 1)
                                        : std::span<const ExpertDelivery::Input>());
         }
@@ -2009,8 +2044,13 @@ struct Core : Products {
             stage(c.missing_ids);
         } else {
             from.await(on);
-            kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,
-                                        n, routes, on, fast_experts);
+            // A CPU-share call's stage runs the call's ids with the CPU's pairs left out
+            // (Call::run_ids), so their experts cross no bus twice; the products of the CPU's
+            // pairs land through the delivery's scatter (a prompt window's compacted rows) or
+            // pair-indexed (a whole-call share).
+            kernels::expert_products<G>(l, table, count, c.run_ids ? c.run_ids : ids, x,
+                                        intermediate, products, workspace, n, routes, on,
+                                        fast_experts);
         }
     }
 
@@ -2049,15 +2089,21 @@ struct Core : Products {
             // part before the reply (the other devices' pairs' rows there are not read).
             const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
             const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream,
-                                                peer.cpu && staged(n)
+                                                peer.cpu && (staged(n) || prompt_share_on())
                                                     ? std::span(&in, 1)
                                                     : std::span<const ExpertDelivery::Input>());
             held_products(l, *peer.delivery, c, int(last - first), mine,
                           reinterpret_cast<const B*>(input), peer.products(),
                           static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
             if (c.cpu) {
-                kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
-                                      c.missing_ids, c.cpu, n, routes, peer.stream);
+                if (c.scatter) {
+                    kernels::scatter_rows<G>(c.products, static_cast<B*>(exchange->part(r)),
+                                             c.scatter, c.scatter_rows, n * routes, peer.stream);
+                } else {
+                    kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)),
+                                          c.cached_ids, c.missing_ids, c.cpu, n, routes,
+                                          peer.stream);
+                }
             }
             exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
         }
@@ -2210,8 +2256,13 @@ struct Core : Products {
                               products, routing.p, n, stream);
             }
             if (call.cpu && delivery) {
-                kernels::take_rows<G>(call.products, products, call.cached_ids, call.missing_ids,
-                                      call.cpu, n, routes, stream);
+                if (call.scatter) {
+                    kernels::scatter_rows<G>(call.products, products, call.scatter,
+                                             call.scatter_rows, n * routes, stream);
+                } else {
+                    kernels::take_rows<G>(call.products, products, call.cached_ids,
+                                          call.missing_ids, call.cpu, n, routes, stream);
+                }
             }
             if (!ranges.empty()) {
                 const auto parts = exchange->collect(stream);
