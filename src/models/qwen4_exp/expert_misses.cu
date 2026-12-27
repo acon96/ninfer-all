@@ -693,6 +693,7 @@ struct ExpertMisses::Impl {
         if (!direct) {
             for (auto& rank : ranks) { rank.window.reset(); }
         }
+        FilePoolPlace place;
         if (cpu || prefill_cpu) {            // By default one thread per physical core, this service's included; pinned, since the
             // products read the experts at memory speed and a core's two threads share its loads.
             // With every expert on disk they compute from bytes just read.
@@ -1078,7 +1079,7 @@ struct ExpertMisses::Impl {
                 }
             }
             if (job.middle.k() != width) {
-                job.middle = ops::GgufCpuActivation(expert_capacity, width);
+                job.middle = ops::GgufCpuActivation(capacity, width);
             }
             job.middle.reset(cpu_matrix(down_p, job, 2).format, n);            job.gate.resize(std::size_t(n) * width);
             job.up.resize(std::size_t(n) * width);
@@ -2092,8 +2093,11 @@ struct ExpertMisses::Impl {
                 }
                 const auto d2h_mb = ExpertSplit::prompt_d2h_suffix(
                     offsets, expert_tokens, tokens, prefill_window, layer.projections[2].rows);
+                double megabytes = 0;
+                for (const auto& entry : order) { megabytes += expert_megabytes(layer, entry.second); }
+                if (!order.empty()) { megabytes /= double(order.size()); }
                 cpu_count = rank.prompt_split.cpu_count_prompt(
-                    uses, expert_megabytes(layer), tokens, layer.projections[2].rows, 0, d2h_mb);
+                    uses, megabytes, tokens, layer.projections[2].rows, 0, d2h_mb);
             }
             // The call's compacted products must fit the product buffer: the share gives way from
             // its most-paired expert first.
