@@ -262,7 +262,7 @@ struct ExpertDeliveryStats {
     now.cpu_experts -= start.cpu_experts;
     now.cpu_pairs -= start.cpu_pairs;
     now.prompt_d2h_bytes -= start.prompt_d2h_bytes;
-    now.prompt_h2d_bytes -= start.prompt_h2h_bytes;
+    now.prompt_h2d_bytes -= start.prompt_h2d_bytes;
     now.bank_reuses -= start.bank_reuses;
     now.prefetched_layers -= start.prefetched_layers;
     now.lent_admissions -= start.lent_admissions;
@@ -287,7 +287,7 @@ struct ExpertDeliveryStats {
     a.cpu_experts += b.cpu_experts;
     a.cpu_pairs += b.cpu_pairs;
     a.prompt_d2h_bytes += b.prompt_d2h_bytes;
-    a.prompt_h2d_bytes += b.prompt_h2h_bytes;
+    a.prompt_h2d_bytes += b.prompt_h2d_bytes;
     a.bank_reuses += b.bank_reuses;
     a.prefetched_layers += b.prefetched_layers;
     a.lent_admissions += b.lent_admissions;
