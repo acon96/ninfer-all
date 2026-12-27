@@ -618,7 +618,10 @@ cache and its rounds):
   agent and reasoning requests).
 - **CPU share.** With host experts, CPU threads compute a share of the misses of a decode or
   verification call, or of a prompt step of up to 64 tokens, from the pinned copy while the GPU copies
-  and runs the rest ([below](#the-cpu-share)). Longer prompt chunks and spans copy every miss.
+  and runs the rest ([below](#the-cpu-share)). Longer prompt chunks and spans copy every miss, unless
+  `--expert-prefill-cpu-share` (off by default) leaves a single-chunk prompt's wide call a share of
+  every missing expert to CPU threads in token windows; disk experts take it at a fixed
+  `--expert-dma-share` below `1`, and not with `--tensor-parallel`.
 
 ## The CPU share
 

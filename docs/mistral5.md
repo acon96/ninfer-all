@@ -163,6 +163,11 @@ experts from RAM and the GPU caches hold less than half of them, a shorter one, 
 or a round of up to 64 requests' tokens, brings only the experts it routes to, and CPU threads
 compute a share of those. A prompt step of 65 to 128 tokens runs as two such calls.
 `--expert-dma-share 1` turns the CPU's share off, and with it these calls past 16 tokens.
+A single-chunk prompt's wide call may instead leave a share of *every* missing expert to CPU
+threads in token windows (`--expert-prefill-cpu-share`, off by default), on host or disk experts,
+including with `--tensor-parallel`; the prompt's last bits may then differ from a share-off run,
+and the share disables itself once the prompt is wide enough that the activations and products it
+crosses cost more than the copies they save.
 
 First token in ms, one request, medians of four texts, alone / after 3,000 cached tokens; "whole
 layers" is release 2026-12-26.21, December 27, 2026. RTX 3090: 370 W, PCIe 4.0 x16, 12 CPUs of a
