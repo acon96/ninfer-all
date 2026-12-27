@@ -17,6 +17,7 @@
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/vmm.h"
+#include "runtime/engine/diagnostics.h"
 
 #include <algorithm>
 #include <atomic>
@@ -167,6 +168,9 @@ struct Storage {
 // Device ranges a call hands the host service (the CPU's operands), into mapped host memory: the
 // pairs' expert ids, then up to kCpuInputs inputs of the family's.
 constexpr int kCpuInputs = 3;
+// Prompt-balance calls before the prompt split fits: the first calls take no share, as the
+// decode split's probes do for the CPU line.
+constexpr std::uint32_t kPromptWarmupCalls = 4;
 struct HostCopies {
     const std::byte* source[1 + kCpuInputs]{};
     std::byte* target[1 + kCpuInputs]{};
@@ -186,7 +190,7 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
                              std::int32_t* missing, std::int32_t* cached_experts,
                              std::int32_t* missing_experts, std::uint32_t* needed,
                              HostCopies copies, handshake::DeviceMailbox mailbox, std::uint32_t tag,
-                             std::uint32_t flags) {
+                             std::uint32_t flags, std::uintptr_t* win_src) {
     extern __shared__ std::uint32_t counts[];
     __shared__ std::uint32_t routes, sets[2][32], listed[2];
     if (threadIdx.x == 0) {
@@ -278,6 +282,13 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
             }
         } else {
             for (std::uint32_t i = threadIdx.x; i < n; i += blockDim.x) { target[i] = source[i]; }
+        }
+    }
+    // A window call's inputs cross the bus in windows on the delivery's own stream: list their
+    // device addresses for it, and copy none of them here (their bytes are zero).
+    if (win_src != nullptr && threadIdx.x == 0) {
+        for (int c = 0; c < 1 + kCpuInputs; ++c) {
+            win_src[c] = reinterpret_cast<std::uintptr_t>(copies.source[c]);
         }
     }
     // The host reads the mask and the copies once it sees the request.
@@ -441,6 +452,26 @@ struct ExpertDelivery::Impl {
     void* host_inputs_mapped = nullptr;
     void* host_ids_mapped    = nullptr;
     Storage products, cpu_flag;
+    // Prompt-width share (ExpertCpuOptions::prompt_window): a split fitted to the prompt calls'
+    // own copies and product phases, the window geometry, the two input planes a window's D2H
+    // copies fill on a stream of their own, the device input addresses a window call's split
+    // kernel lists, the compacted products' scatter and row count, and the current call's
+    // busy-window and scatter state.
+    bool windowed = false;
+    std::uint32_t prompt_window = 0; // the clamped window's tokens
+    std::uint32_t prompt_stride = 0; // the inputs' bytes a token takes, all of them
+    std::vector<std::uint32_t> prompt_strides; // each input's bytes per token
+    ExpertSplit prompt_split;
+    std::uint32_t prompt_calls = 0;
+    std::unique_ptr<PinnedHostBuffer> win_planes, win_src_host, run_ids_host;
+    void* win_src_mapped = nullptr;
+    Storage win_scatter, win_rows, run_ids_dev;
+    cudaStream_t win_copies = nullptr;
+    std::array<cudaEvent_t, 2> win_copied{};
+    std::size_t call_prompt_missing = 0; // the call's misses the prompt planner considered
+    std::uint64_t call_prompt_d2h = 0;
+    std::vector<std::uint8_t> pw_busy;
+    std::vector<std::int32_t> pw_scatter;
     std::vector<std::byte> cpu_bytes;
     cudaEvent_t copies_begun = nullptr, copies_done = nullptr; // an eager call's copies, timed
     // The CPU workers spin (spinning) until cpu_until, 500 ms after the last call whose misses
@@ -616,6 +647,19 @@ struct ExpertDelivery::Impl {
         if (options.cpu.products != nullptr &&
             (options.cpu.product_bytes == 0 || !(options.cpu.share >= 0 && options.cpu.share <= 1))) {
             throw std::invalid_argument("expert delivery: a CPU share needs its products and a share in [0, 1]");
+        }
+        if (options.cpu.prompt_window != 0) {
+            if (options.cpu.products == nullptr || !options.cpu.products->prompt_windowed() ||
+                options.cpu.prompt_top_k == 0 || options.cpu.prompt_row_bytes == 0 ||
+                options.cpu.prompt_input_stride.empty() ||
+                options.cpu.prompt_input_stride.size() > std::size_t(kCpuInputs) ||
+                options.cpu.prompt_over_tokens == 0) {
+                throw std::invalid_argument(
+                    "expert delivery: a prompt-window share needs windowed products, its geometry "
+                    "and a whole-call limit");
+            }
+            windowed      = true;
+            prompt_window = ExpertSplit::clamp_prefill_window(options.cpu.prompt_window);
         }
         // The largest expert's bytes, and its file reads' direct covers; the most segments that an
         // expert's copies and the zeros after its blobs take in a list.
@@ -933,6 +977,30 @@ struct ExpertDelivery::Impl {
             products.fill();
             cpu_flag.fill();
             allocation.metadata_bytes += products.backing_bytes() + cpu_flag.backing_bytes();
+            run_ids_host = pinned(std::size_t(options.pair_capacity) * 4);
+            run_ids_dev =
+                Storage(std::size_t(options.pair_capacity) * 4, rank.device, options.suspendable);
+            allocation.metadata_bytes += run_ids_dev.backing_bytes();
+            if (windowed) {
+                std::uint64_t stride = 0;
+                for (const auto bytes : options.cpu.prompt_input_stride) {
+                    prompt_strides.push_back(bytes);
+                    stride += bytes;
+                }
+                prompt_stride = std::uint32_t(stride);
+                // Two planes of a window's inputs: the window after a computing one copies into
+                // the other while it computes.
+                win_planes = pinned(2ULL * prompt_window * stride);
+                allocation.pinned_bytes += win_planes->size();
+                win_src_host = pinned((1 + kCpuInputs) * sizeof(std::uintptr_t));
+                CUDA_CHECK(cudaHostGetDevicePointer(&win_src_mapped, win_src_host->data(), 0));
+                allocation.pinned_bytes += win_src_host->size();
+                win_scatter =
+                    Storage(std::size_t(options.pair_capacity) * 4, rank.device, options.suspendable);
+                win_rows = Storage(4, rank.device, options.suspendable);
+                allocation.metadata_bytes +=
+                    win_scatter.backing_bytes() + win_rows.backing_bytes();
+            }
             pool = std::make_unique<CpuSpinPool>(place.threads, true, options.cpu.first_core);
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -943,6 +1011,14 @@ struct ExpertDelivery::Impl {
         try {
             rounds       = create_copy_stream();
             ahead_copies = create_copy_stream();
+            if (windowed) {
+                // The prompt windows' D2H copies: a stream of their own, so a window never waits
+                // behind the round's expert copies.
+                CUDA_CHECK(cudaStreamCreateWithFlags(&win_copies, cudaStreamNonBlocking));
+                for (auto& event : win_copied) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                }
+            }
             if (copy_kernel) {
                 // A list holds every expert of a layer and a round's, every layer's table, and the
                 // call's ids, lists and ranges.
@@ -995,6 +1071,8 @@ struct ExpertDelivery::Impl {
             cudaStreamDestroy(copies);
             if (rounds) { cudaStreamDestroy(rounds); }
             if (ahead_copies) { cudaStreamDestroy(ahead_copies); }
+            if (win_copies) { cudaStreamDestroy(win_copies); }
+            for (auto& event : win_copied) { if (event) { cudaEventDestroy(event); } }
             throw;
         }
     }
@@ -1005,7 +1083,9 @@ struct ExpertDelivery::Impl {
         ninfer::wait_for_stream(rank.stream);
         stopping.store(true, std::memory_order_release);
         if (service.joinable()) { service.join(); }
-        for (auto stream : {copies, rounds, ahead_copies}) { ninfer::wait_for_stream(stream); }
+        for (auto stream : {copies, rounds, ahead_copies, win_copies}) {
+            if (stream) { ninfer::wait_for_stream(stream); }
+        }
         for (auto& part : parts) { cudaEventDestroy(part.copied); }
         for (auto& layer : layers) {
             for (auto event : layer.uploaded) { if (event) { cudaEventDestroy(event); } }
@@ -1021,7 +1101,10 @@ struct ExpertDelivery::Impl {
              {round_staged, copies_begun, copies_done, ahead.landed[0], ahead.landed[1]}) {
             cudaEventDestroy(event);
         }
-        for (auto stream : {copies, rounds, ahead_copies}) { cudaStreamDestroy(stream); }
+        for (auto stream : {copies, rounds, ahead_copies, win_copies}) {
+            if (stream) { cudaStreamDestroy(stream); }
+        }
+        for (auto& event : win_copied) { if (event) { cudaEventDestroy(event); } }
     }
 
     void check() const {
@@ -2152,6 +2235,79 @@ struct ExpertDelivery::Impl {
         return out;
     }
 
+    // The CPU's share of a prompt-width call's misses: the split ExpertSplit::cpu_count_prompt
+    // fits to the earlier prompt calls' own copies and product times (prompt_balance; none until
+    // the fit has seen enough of them) or a fixed share, capped to the product buffer's compacted
+    // rows. Marks them in call_cpu, as cpu_share does. The fitted rule prices the activation
+    // copies a candidate split actually makes: the busy token windows' input planes, per suffix of
+    // the most-paired-first order (prompt_d2h_suffix).
+    std::vector<std::int32_t> cpu_share_prompt(std::size_t li, const std::uint32_t* needed,
+                                               int held, std::uint32_t tokens,
+                                               std::uint32_t pairs) {
+        const auto& layer = layers[li];
+        std::vector<std::pair<std::uint32_t, std::int32_t>> order;
+        for (int e = 0; e < int(layer.source.experts.size()); ++e) {
+            if (!(needed[e] & kMiss)) { continue; }
+            const auto s = layer.slot_of[std::size_t(e)];
+            if (s >= 0 && !slots[std::size_t(s)].pending) { continue; }
+            if (held >= 0 && bank_state[std::size_t(held)].valid[std::size_t(e)]) { continue; }
+            order.emplace_back(needed[e] & kCountMask, e);
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<int> uses;
+        uses.reserve(order.size());
+        for (const auto& [n, e] : order) { uses.push_back(int(n)); }
+        std::size_t count = 0;
+        if (options.cpu.prompt_balance) {
+            ++prompt_calls;
+            if (prompt_calls >= kPromptWarmupCalls) {
+                std::vector<std::uint32_t> offsets(order.size() + 1, 0);
+                for (std::size_t i = 0; i < order.size(); ++i) {
+                    offsets[i + 1] = offsets[i] + std::uint32_t(order[i].first);
+                }
+                std::vector<std::int32_t> expert_tokens(offsets.back());
+                std::vector<std::uint32_t> cursor(offsets.begin(), offsets.end() - 1);
+                std::vector<std::int32_t> position(layer.source.experts.size(), -1);
+                for (std::size_t i = 0; i < order.size(); ++i) {
+                    position[std::size_t(order[i].second)] = std::int32_t(i);
+                }
+                const std::int32_t* ids = static_cast<const std::int32_t*>(host_ids->data());
+                const std::uint32_t top = options.cpu.prompt_top_k;
+                for (std::uint32_t p = 0; p < pairs; ++p) {
+                    const std::int32_t e = ids[p];
+                    if (e < 0 || std::size_t(e) >= position.size()) { continue; }
+                    const std::int32_t at = position[std::size_t(e)];
+                    if (at >= 0) {
+                        expert_tokens[std::size_t(cursor[std::size_t(at)]++)] = std::int32_t(p / top);
+                    }
+                }
+                // The planner's byte estimate: the window planes as BF16, the inputs' actual bytes
+                // a token takes standing for twice the width.
+                const int hidden = int(prompt_stride / 2);
+                const auto d2h_mb = ExpertSplit::prompt_d2h_suffix(
+                    offsets, expert_tokens, tokens, prompt_window, hidden);
+                count = prompt_split.cpu_count_prompt(uses, megabytes(li), tokens, hidden, 0,
+                                                      d2h_mb);
+            }
+        } else if (options.cpu.prompt_share) {
+            count = std::min(order.size(),
+                             std::size_t(std::lround(double(order.size()) * *options.cpu.prompt_share)));
+        }
+        // The call's compacted products must fit the product buffer: the share gives way from its
+        // most-paired expert first.
+        count = ExpertSplit::cap_prompt_pairs(
+            uses, count,
+            ExpertSplit::prompt_pair_rows(options.cpu.product_bytes, options.cpu.prompt_row_bytes));
+        std::vector<std::int32_t> out;
+        for (std::size_t i = order.size() - count; i < order.size(); ++i) {
+            out.push_back(order[i].second);
+            call_cpu[std::size_t(order[i].second)] = 1;
+        }
+        call_prompt_missing = order.size();
+        return out;
+    }
+
     // The experts of a call the CPU computes: where it reads each blob (where host memory holds it
     // whole, else in cpu_bytes) and the reads that fill cpu_bytes.
     struct CpuPart {
@@ -2204,24 +2360,33 @@ struct ExpertDelivery::Impl {
     }
 
     // The served call's missing set without the CPU's experts, in host_missing: per pair, then as a
-    // list. `upload` takes each part's device address, source and bytes.
+    // list. Also the GPU stage's ids (run_ids): per pair the expert it computes -- the cached
+    // pair's or the missing pair's the CPU does not take -- -1 for the CPU's pairs. `upload`
+    // takes each part's device address, source and bytes.
     template <typename Upload>
     void leave_to_cpu(std::size_t li, std::uint32_t pairs, const std::uint32_t* needed,
                       Upload&& upload) {
         const auto* ids   = static_cast<const std::int32_t*>(host_ids->data());
         auto* missing     = static_cast<std::int32_t*>(host_missing->data());
         auto* listed      = missing + options.pair_capacity;
+        auto* run         = static_cast<std::int32_t*>(run_ids_host->data());
         const int experts = int(layers[li].source.experts.size());
         const auto left   = [&](std::int32_t e) {
             return e >= 0 && e < experts && (needed[e] & kMiss) && !call_cpu[std::size_t(e)];
         };
-        for (std::uint32_t p = 0; p < pairs; ++p) { missing[p] = left(ids[p]) ? ids[p] : -1; }
+        for (std::uint32_t p = 0; p < pairs; ++p) {
+            const std::int32_t e      = ids[p];
+            const bool cached         = e >= 0 && e < experts && (needed[std::size_t(e)] & kHit) != 0;
+            missing[p]                = left(e) ? e : -1;
+            run[p]                    = cached || left(e) ? e : -1;
+        }
         listed[0] = 0;
         for (int e = 0; e < experts; ++e) {
             if (left(e)) { listed[1 + listed[0]++] = e; }
         }
         upload(missing_ids.p, missing, std::size_t(pairs) * 4);
         upload(missing_experts, listed, std::size_t(1 + listed[0]) * 4);
+        upload(run_ids_dev.p, run, std::size_t(pairs) * 4);
     }
 
     // The CPU's products of `cpu` for the served call of `pairs` pairs, in host_products, whose
@@ -2255,6 +2420,157 @@ struct ExpertDelivery::Impl {
         set_cpu_flag(1, upload);
     }
 
+    // The CPU's share of a prompt-width call: its tokens in windows of prompt_window tokens.
+    // Each window's input slices cross the bus on `win_copies` -- a stream of their own, so a
+    // window is never ordered behind the round's expert copies -- while the window before it
+    // computes (two planes alternate); a window whose tokens no CPU expert takes is skipped,
+    // D2H and all. The windows' compacted products append to the call's product buffer in their
+    // scatter's order, so the family's second stage adds them through the scatter map whatever
+    // the window order, and integer addition keeps that independent of the windows. The GPU's
+    // rounds (`issue`) and the disk reads already ran in issue_with_cpu's prologue.
+    template <typename Upload>
+    void compute_prompt(std::size_t li, const std::vector<std::int32_t>& cpu, const CpuPart& part,
+                        std::uint32_t tokens, std::uint32_t pairs, const std::uint32_t* needed,
+                        double read_us, double side_us, ExpertDeliveryStats& delta,
+                        Upload&& upload) {
+        using Clock   = std::chrono::steady_clock;
+        const auto started = Clock::now();
+        const std::uint32_t win     = prompt_window;
+        const std::size_t plane    = std::size_t(win) * prompt_stride;
+        auto* planes               = static_cast<std::byte*>(win_planes->data());
+        const auto* src            = static_cast<const std::uintptr_t*>(win_src_host->data());
+        const auto* ids            = static_cast<const std::int32_t*>(host_ids->data());
+        const std::uint32_t top    = options.cpu.prompt_top_k;
+        const std::uint32_t windows = (tokens + win - 1) / win;
+        pw_busy.assign(windows, 0);
+        std::size_t busy = 0;
+        for (std::uint32_t p = 0; p < pairs; ++p) {
+            const std::int32_t e = ids[p];
+            if (e < 0 || std::size_t(e) >= call_cpu.size() || !call_cpu[std::size_t(e)]) { continue; }
+            const std::uint32_t w = (p / top) / win;
+            if (pw_busy[std::size_t(w)]++ == 0) { ++busy; }
+        }
+        // The parity of the plane the next window copies into, and of the one to compute: one
+        // copy and one plane per window, so they stay in step whatever the windows take.
+        std::uint32_t fill = 0, ready = 0;
+        call_prompt_d2h = 0;
+        const auto copy_window = [&](std::uint32_t w0) {
+            const std::uint32_t w1 = std::min(tokens, w0 + win);
+            std::size_t off       = 0;
+            std::uint64_t bytes   = 0;
+            for (std::size_t i = 0; i < prompt_strides.size(); ++i) {
+                const std::uint64_t stride = prompt_strides[i];
+                if (stride == 0) { continue; }
+                const auto* from = reinterpret_cast<const std::byte*>(src[1 + i]) +
+                                   std::size_t(w0) * stride;
+                CUDA_CHECK(cudaMemcpyAsync(planes + std::size_t(fill) * plane + off, from,
+                                           std::size_t(w1 - w0) * stride, cudaMemcpyDeviceToHost,
+                                           win_copies));
+                off += std::size_t(win) * stride;
+                bytes += std::size_t(w1 - w0) * stride;
+            }
+            CUDA_CHECK(cudaEventRecord(win_copied[fill], win_copies));
+            call_prompt_d2h += bytes;
+            fill ^= 1U;
+        };
+        // The call's input is the stream's device memory, produced before the split kernel that
+        // published this request ran to completion, so the copies need no wait of their own: the
+        // window stream carries only them.
+        std::uint32_t i = 0;
+        while (i < windows && pw_busy[std::size_t(i)] == 0) { ++i; }
+        if (i < windows) { copy_window(i * win); }
+        double cpu_us       = 0;
+        std::uint32_t rows  = 0, jobs = 0;
+        std::size_t used    = 0;
+        int widest          = 0;
+        ExpertCpuPhases phases;
+        pw_scatter.clear();
+        for (; i < windows; ++i) {
+            if (pw_busy[std::size_t(i)] == 0) { continue; }
+            const std::uint32_t w0 = i * win;
+            const std::uint32_t w1 = std::min(tokens, w0 + win);
+            // The next window that takes a token crosses the bus while this one's products run.
+            std::uint32_t next = i + 1;
+            while (next < windows && pw_busy[std::size_t(next)] == 0) { ++next; }
+            if (next < windows) { copy_window(next * win); }
+            CUDA_CHECK(ninfer::wait_for_event(win_copied[ready]));
+            const std::uint32_t at = rows;
+            for (std::uint32_t p = w0 * top; p < w1 * top; ++p) {
+                const std::int32_t e = ids[p];
+                if (e >= 0 && std::size_t(e) < call_cpu.size() && call_cpu[std::size_t(e)]) {
+                    pw_scatter.push_back(std::int32_t(p));
+                }
+            }
+            ExpertCpuProducts::Work work;
+            work.layer       = li;
+            work.experts     = cpu;
+            work.blobs       = part.blobs;
+            work.ids         = {ids, pairs};
+            work.inputs      = planes + std::size_t(ready) * plane;
+            work.products    = static_cast<std::byte*>(host_products->data()) + used;
+            work.pool        = pool.get();
+            work.token_begin = std::int32_t(w0);
+            work.token_end   = std::int32_t(w1);
+            work.scatter     = std::span(pw_scatter).subspan(at);
+            const auto done  = options.cpu.products->compute_window(work);
+            cpu_us += done.microseconds;
+            phases.quantize += done.phases.quantize;
+            phases.gate_up  += done.phases.gate_up;
+            phases.middle   += done.phases.middle;
+            phases.down     += done.phases.down;
+            jobs += done.jobs;
+            widest = std::max(widest, done.widest);
+            used += done.bytes;
+            if (used > options.cpu.product_bytes) {
+                throw std::logic_error("expert delivery: CPU products exceed their buffer");
+            }
+            rows += std::uint32_t(pw_scatter.size() - at);
+            ready ^= 1U;
+        }
+        const auto wall_us =
+            std::chrono::duration<double, std::micro>(Clock::now() - started).count();
+        // The missing set and the GPU stage's ids, then the scatter, its row count and the
+        // products for the device.
+        leave_to_cpu(li, pairs, needed, upload);
+        if (rows != 0) {
+            upload(win_scatter.p, pw_scatter.data(), std::size_t(rows) * 4);
+        }
+        const std::int32_t row_count = std::int32_t(rows);
+        upload(win_rows.p, &row_count, 4);
+        if (used != 0) { upload(products.p, host_products->data(), used); }
+        set_cpu_flag(1, upload);
+        double work_done = 0;
+        std::uint64_t avoided = 0;
+        for (const auto e : cpu) {
+            const int n = int(needed[std::size_t(e)] & kCountMask);
+            delta.cpu_pairs += std::uint64_t(n);
+            work_done += ExpertSplit::cpu_work(layers[li].megabytes, n);
+            for (const auto& blob : layers[li].source.experts[std::size_t(e)]) {
+                avoided += blob.bytes;
+            }
+        }
+        delta.cpu_experts += cpu.size();
+        delta.read_bytes += part.file_bytes;
+        delta.prompt_d2h_bytes += call_prompt_d2h;
+        delta.prompt_h2d_bytes += used;
+        if (options.cpu.prompt_balance) { prompt_split.computed(work_done, cpu_us + read_us); }
+        if (options.cpu.diagnostic.callback) {
+            ninfer::runtime::publish_diagnostic(
+                options.cpu.diagnostic, DiagnosticLevel::Debug,
+                "expert delivery: prompt layer %zu, %u tokens: the CPU computes %zu of %zu missing "
+                "experts (%u pairs, %zu window%s of %u, %zu jobs, widest expert %d pairs), "
+                "%.1f MiB of expert copies avoided for %.1f MiB D2H and %.1f MiB H2D in "
+                "%.1f ms CPU (%.1f ms wall): quantize %.1f, gate and up %.1f, middle %.1f, down "
+                "%.1f ms (rounds' host enqueue %.1f)",
+                li, tokens, cpu.size(), call_prompt_missing, rows,
+                busy, busy == 1 ? "" : "s", win, std::size_t(jobs), widest,
+                double(avoided) / 1048576.0, double(call_prompt_d2h) / 1048576.0,
+                double(used) / 1048576.0, cpu_us / 1000.0, wall_us / 1000.0,
+                phases.quantize / 1000.0, phases.gate_up / 1000.0, phases.middle / 1000.0,
+                phases.down / 1000.0, side_us / 1000.0);
+        }
+    }
+
     // *Call::cpu, when it changes.
     template <typename Upload>
     void set_cpu_flag(std::int32_t value, Upload&& upload) {
@@ -2268,9 +2584,13 @@ struct ExpertDelivery::Impl {
     // activation's repacking, the jobs' buffers) would otherwise delay every copy of the call. A
     // disk expert's reads join the copies' last reads (flush_reads), or follow the copies where no
     // read is staged.
+    // An eager call's copies (`issue`), then the CPU's products of `cpu`: their setup (the
+    // activation's repacking, the jobs' buffers) would otherwise delay every copy of the call. A
+    // disk expert's reads join the copies' last reads (flush_reads), or follow the copies where no
+    // read is staged. A prompt-width call takes the window path instead of the whole-call one.
     void issue_with_cpu(std::size_t li, const std::vector<std::int32_t>& cpu, std::uint32_t pairs,
                         const std::uint32_t* needed, ExpertDeliveryStats& delta,
-                        const std::function<void()>& issue) {
+                        const std::function<void()>& issue, bool prompt_call = false) {
         const auto upload = [&](void* target, const void* source, std::size_t bytes) {
             transfer(copies, target, source, bytes, cudaMemcpyHostToDevice);
         };
@@ -2282,12 +2602,16 @@ struct ExpertDelivery::Impl {
         auto part     = cpu_sources(li, cpu);
         share_reads   = part.reads.empty() ? nullptr : &part.reads;
         share_read_us = -1;
+        const auto side_begun = std::chrono::steady_clock::now();
         try {
             issue();
         } catch (...) {
             share_reads = nullptr;
             throw;
         }
+        const double side_us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - side_begun)
+                .count();
         share_reads    = nullptr;
         double read_us = share_read_us < 0 ? 0 : share_read_us;
         if (!part.reads.empty() && share_read_us < 0) { // no staged reads took them along
@@ -2297,8 +2621,13 @@ struct ExpertDelivery::Impl {
                                                                 reading)
                           .count();
         }
-        leave_to_cpu(li, pairs, needed, upload);
-        compute_cpu(li, cpu, part, pairs, needed, read_us, delta, upload);
+        if (prompt_call) {
+            compute_prompt(li, cpu, part, pairs / options.cpu.prompt_top_k, pairs, needed, read_us,
+                           side_us, delta, upload);
+        } else {
+            leave_to_cpu(li, pairs, needed, upload);
+            compute_cpu(li, cpu, part, pairs, needed, read_us, delta, upload);
+        }
     }
 
     // A replayed call's copies, listed for the kernels of its graph: first those of its missing
@@ -2423,7 +2752,22 @@ struct ExpertDelivery::Impl {
         }
         const bool lent = !wide && any_lent();
         std::vector<std::int32_t> lent_taken;
-        const auto cpu = cpu_operands ? cpu_share(li, needed, held) : std::vector<std::int32_t>{};
+        // A call that came with the CPU's operands (a decode or verification call on the products
+        // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
+        // A prompt-width call (more tokens than the family's whole-call limit) takes the window
+        // share instead, planned by its own prompt split.
+        const std::uint32_t call_tokens = windowed && options.cpu.prompt_top_k != 0
+                                              ? request.width / options.cpu.prompt_top_k
+                                              : 0;
+        const bool prompt_call = windowed && cpu_operands &&
+                                 call_tokens > options.cpu.prompt_over_tokens &&
+                                 (options.cpu.prompt_share || options.cpu.prompt_balance);
+        std::vector<std::int32_t> cpu;
+        if (prompt_call) {
+            cpu = cpu_share_prompt(li, needed, held, call_tokens, request.width);
+        } else if (cpu_operands) {
+            cpu = cpu_share(li, needed, held);
+        }
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
         std::vector<std::int32_t> to_bank;
         for (int e = 0; e < experts; ++e) {
@@ -2526,7 +2870,7 @@ struct ExpertDelivery::Impl {
         handshake->phase("serving: reading the misses, issuing their copies, the CPU share");
         share_read_us = -1;
         if (layer.cpu && host_flag) {
-            issue_with_cpu(li, cpu, request.width, needed, delta, issue);
+            issue_with_cpu(li, cpu, request.width, needed, delta, issue, prompt_call);
         } else {
             issue();
         }
@@ -2543,6 +2887,10 @@ struct ExpertDelivery::Impl {
             const double copy_us = 1e3 * double(milliseconds);
             split.copied(double(delta.copied_bytes - copied_before) / 1e6,
                          std::max(copy_us - std::max(share_read_us, 0.0), 0.5 * copy_us));
+            if (prompt_call) {
+                prompt_split.copied(double(delta.copied_bytes - copied_before) / 1e6,
+                                    std::max(copy_us - std::max(share_read_us, 0.0), 0.5 * copy_us));
+            }
         }
         delta.service_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
@@ -3023,6 +3371,13 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
               static_cast<const std::int32_t*>(p.missing_ids.p), p.cached_experts,
               p.missing_experts};
     const bool cpu = p.host_flag && layer.cpu && !inputs.empty();
+    // A prompt-window call: wider than the family's whole-call limit, so its misses take the
+    // window path and its inputs cross the bus in windows on the delivery's own stream instead of
+    // the split copying them to the host.
+    const std::uint32_t tokens = p.windowed && p.options.cpu.prompt_top_k != 0
+                                     ? pairs / p.options.cpu.prompt_top_k
+                                     : 0;
+    const bool window = cpu && p.windowed && tokens > p.options.cpu.prompt_over_tokens;
     HostCopies copies;
     if (cpu) {
         // The CPU's operands: the pairs' experts and the family's inputs.
@@ -3032,19 +3387,32 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         copies.source[0] = reinterpret_cast<const std::byte*>(ids);
         copies.target[0] = static_cast<std::byte*>(p.host_ids_mapped);
         copies.bytes[0]  = pairs * 4;
+        if (window) {
+            // A window call whose planner takes no expert leaves the rows at zero, so the family's
+            // scatter stage adds nothing whatever an earlier window call left there.
+            CUDA_CHECK(cudaMemsetAsync(p.win_rows.p, 0, 4, stream));
+        }
         std::size_t at = 0;
         for (std::size_t i = 0; i < inputs.size(); ++i) {
             const auto& input = inputs[i];
-            if (input.bytes > p.options.cpu.input_bytes - std::min(at, p.options.cpu.input_bytes)) {
+            if (!window &&
+                input.bytes > p.options.cpu.input_bytes - std::min(at, p.options.cpu.input_bytes)) {
                 throw std::invalid_argument("expert delivery: CPU inputs exceed their buffer");
             }
             copies.source[1 + i] = static_cast<const std::byte*>(input.data);
             copies.target[1 + i] = static_cast<std::byte*>(p.host_inputs_mapped) + at;
-            copies.bytes[1 + i]  = std::uint32_t(input.bytes);
+            // A window call's inputs: the split kernel lists their addresses for the window
+            // copies; nothing of them crosses the bus here.
+            copies.bytes[1 + i]  = window ? 0 : std::uint32_t(input.bytes);
             at += input.bytes;
         }
         call.products = p.products.p;
         call.cpu = static_cast<const std::int32_t*>(p.cpu_flag.p);
+        call.run_ids = static_cast<const std::int32_t*>(p.run_ids_dev.p);
+        if (window) {
+            call.scatter = static_cast<const std::int32_t*>(p.win_scatter.p);
+            call.scatter_rows = static_cast<const std::int32_t*>(p.win_rows.p);
+        }
     }
     const bool replayed = p.copy_kernel && capturing(stream);
     p.awaited_lists     = replayed ? p.list_count(index, pairs) : 0;
@@ -3055,7 +3423,8 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         static_cast<std::int32_t*>(p.cached_ids.p), static_cast<std::int32_t*>(p.missing_ids.p),
         p.cached_experts, p.missing_experts, static_cast<std::uint32_t*>(p.needed_mapped), copies,
         p.handshake->device(), std::uint32_t(index),
-        (cpu ? kCpuCall : 0) | (replayed ? kReplayed : 0));
+        (cpu ? kCpuCall : 0) | (replayed ? kReplayed : 0),
+        window ? static_cast<std::uintptr_t*>(p.win_src_mapped) : nullptr);
     CUDA_CHECK(cudaGetLastError());
     if (replayed) { p.routes_split = capture_dependencies(stream); }
     return call;
