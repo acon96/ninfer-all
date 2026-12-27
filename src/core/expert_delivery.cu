@@ -2287,7 +2287,7 @@ struct ExpertDelivery::Impl {
                 const int hidden = int(prompt_stride / 2);
                 const auto d2h_mb = ExpertSplit::prompt_d2h_suffix(
                     offsets, expert_tokens, tokens, prompt_window, hidden);
-                count = prompt_split.cpu_count_prompt(uses, megabytes(li), tokens, hidden, 0,
+                count = prompt_split.cpu_count_prompt(uses, layer.megabytes, tokens, hidden, 0,
                                                       d2h_mb);
             }
         } else if (options.cpu.prompt_share) {
@@ -2403,7 +2403,9 @@ struct ExpertDelivery::Impl {
         work.inputs   = static_cast<const std::byte*>(host_inputs->data());
         work.products = static_cast<std::byte*>(host_products->data());
         work.pool     = pool.get();
-        const auto [used, microseconds] = options.cpu.products->compute(work);
+        const auto done        = options.cpu.products->compute(work);
+        const auto used        = done.bytes;
+        const auto microseconds = done.microseconds;
         if (used > options.cpu.product_bytes) {
             throw std::logic_error("expert delivery: CPU products exceed their buffer");
         }
