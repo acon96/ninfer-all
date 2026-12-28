@@ -267,6 +267,20 @@ MoeRouting moe_local_sort_vector(const std::int32_t* ids, int pairs, int begin, 
 void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* weights, int tokens,
                        int per_token, int row_values, unsigned long long* fixed,
                        cudaStream_t stream);
+// The GPU stage's product rows into the fixed-point sums: the pairs run_ids names (the call's ids
+// with the CPU's pairs left out) contribute fixed(rows[p] * weights[p]) to their token's sum,
+// rows[p] the pair's FP32 row, as the vector kernels' weighted output does. Several pairs of one
+// token race on the same sum, so the adds are atomic.
+void add_weighted_rows(unsigned long long* sums, const float* rows, const float* weights,
+                       const std::int32_t* run_ids, int pairs, int top_k, int hidden,
+                       cudaStream_t stream);
+// The CPU's compacted prompt-window products into the fixed-point sums: product row i is the
+// product of the call's pair scatter[i], into its token's sum; *count rows, integer addition
+// keeping the windows' order independent. Several rows of one token race on the same sum, so the
+// adds are atomic.
+void add_fixed_scatter(unsigned long long* sums, const void* products,
+                       const std::int32_t* scatter, const std::int32_t* count, int pairs, int top_k,
+                       int hidden, cudaStream_t stream);
 void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* parts, int count,
                      std::int64_t n, cudaStream_t stream);
 

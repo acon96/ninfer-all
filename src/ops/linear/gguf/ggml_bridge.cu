@@ -1170,6 +1170,57 @@ void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* 
     detail::check(cudaGetLastError(), "moe_weighted_rows launch");
 }
 
+
+__global__ void add_weighted_rows_kernel(unsigned long long* __restrict__ sums,
+                                         const float* __restrict__ rows,
+                                         const float* __restrict__ weights,
+                                         const std::int32_t* __restrict__ run_ids, int top_k,
+                                         int hidden, std::int64_t total) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) { return; }
+    const int p = int(i / hidden);
+    if (run_ids[p] < 0) { return; }
+    const int h = int(i % hidden);
+    atomicAdd(&sums[std::int64_t(p / top_k) * hidden + h],
+              static_cast<unsigned long long>(fixed_product(rows[i], weights[p])));
+}
+
+void add_weighted_rows(unsigned long long* sums, const float* rows, const float* weights,
+                       const std::int32_t* run_ids, int pairs, int top_k, int hidden,
+                       cudaStream_t stream) {
+    if (pairs <= 0) { return; }
+    const std::int64_t total = std::int64_t(pairs) * hidden;
+    add_weighted_rows_kernel<<<unsigned((total + 255) / 256), 256, 0, stream>>>(
+        sums, rows, weights, run_ids, top_k, hidden, total);
+    detail::check(cudaGetLastError(), "add_weighted_rows launch");
+}
+
+__global__ void add_fixed_scatter_kernel(unsigned long long* __restrict__ sums,
+                                         const unsigned long long* __restrict__ products,
+                                         const std::int32_t* __restrict__ scatter,
+                                         const std::int32_t* __restrict__ count, int top_k,
+                                         int hidden, std::int64_t total) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total || *count <= 0) { return; }
+    const int r = int(i / hidden);
+    if (r >= *count) { return; }
+    const int t = scatter[r] / top_k;
+    const int h = int(i % hidden);
+    atomicAdd(&sums[std::int64_t(t) * hidden + h], products[i]);
+}
+
+void add_fixed_scatter(unsigned long long* sums, const void* products,
+                       const std::int32_t* scatter, const std::int32_t* count, int pairs, int top_k,
+                       int hidden, cudaStream_t stream) {
+    if (pairs <= 0) { return; }
+    // `pairs` bounds the row count: a window's rows never exceed the call's pairs.
+    const std::int64_t total = std::int64_t(pairs) * hidden;
+    add_fixed_scatter_kernel<<<unsigned((total + 255) / 256), 256, 0, stream>>>(
+        sums, static_cast<const unsigned long long*>(products), scatter, count, top_k, hidden,
+        total);
+    detail::check(cudaGetLastError(), "add_fixed_scatter launch");
+}
+
 void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* parts, int count,
                      std::int64_t n, cudaStream_t stream) {
     if (count < 0 || count > kMaxFixedParts || n < 0) {

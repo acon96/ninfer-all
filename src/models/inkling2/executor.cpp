@@ -4032,9 +4032,9 @@ struct Executor::Impl {
             auto* fixed = static_cast<unsigned long long*>(
                 workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream));
-            kernels::add_weighted_rows(fixed, rows, weights, call->run_ids, pairs, k, hidden,
+            gguf::add_weighted_rows(fixed, rows, weights, call->run_ids, pairs, k, hidden,
                                        stream);
-            kernels::add_fixed_scatter(fixed, call->products, call->scatter, call->scatter_rows,
+            gguf::add_fixed_scatter(fixed, call->products, call->scatter, call->scatter_rows,
                                        pairs, k, hidden, stream);
             ra.fixed = fixed;
         } else {

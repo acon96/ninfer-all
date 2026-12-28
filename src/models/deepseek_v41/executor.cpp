@@ -4321,9 +4321,9 @@ struct Executor::Impl {
             // fixed-point sums, as a vector call's two stages' do.
             auto* fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream));
-            kernels::add_weighted_rows(fixed, rows, weights, call->run_ids, pairs, k, hidden,
+            gguf::add_weighted_rows(fixed, rows, weights, call->run_ids, pairs, k, hidden,
                                        stream);
-            kernels::add_fixed_scatter(fixed, call->products, call->scatter, call->scatter_rows,
+            gguf::add_fixed_scatter(fixed, call->products, call->scatter, call->scatter_rows,
                                        pairs, k, hidden, stream);
             combine.fixed = fixed;
         } else {
