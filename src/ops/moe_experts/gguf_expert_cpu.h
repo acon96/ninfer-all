@@ -95,7 +95,8 @@ public:
     [[nodiscard]] int k() const noexcept { return k_; }
     [[nodiscard]] QType format() const noexcept { return format_; }
     [[nodiscard]] const std::int8_t* codes(int token) const noexcept {
-        return codes_.data() + std::size_t(token) * stride_;    }
+        return (codes_w ? codes_w : codes_.data()) + std::size_t(token) * stride_;
+    }
     // One scale per 32 values: q8_1's d, rounded to binary16.
     [[nodiscard]] const float* scales(int token) const noexcept {
         return (scales_w ? scales_w : scales_.data()) + std::size_t(token) * groups_;
@@ -137,26 +138,11 @@ private:
     const std::int32_t *sums_w = nullptr, *first_sums_w = nullptr;
 };
 
-// Tokens an activation may hold for the vector rows by default. gguf_cpu_rows tiles a call holding
-// more tokens than the width in force into blocks of it, so no caller issues several products itself;
-// the width bounds how many tokens one weight pass of the vector rows serves (the scalar rows, kept
-// as the reference, take any count at an order of magnitude slower a token).
+// Tokens one weight pass of the vector rows serves. gguf_cpu_rows tiles a call holding more
+// tokens into blocks of this, so no caller issues several products itself; the scalar rows, kept
+// as the reference, take any count at an order of magnitude slower a token.
 inline constexpr int kGgufCpuVectorTokens = 16;
 
-// The widest activation the compiled vector rows can take. Their accumulators are four lane-quarter
-// vectors a token, so the width is a compile-time bound on an array; the rows' cost a token does not
-// depend on the compiled width at the widths a call uses (measured flat from 8 to 64 tokens on AVX2's
-// Q5_K rows at 640 x 2560), so the tile is compiled at its widest and the width in force is chosen
-// at run time. A value above this needs the tile widened, not just the width.
-inline constexpr int kGgufCpuVectorTileTokens = 64;
-
-// The width in force: kGgufCpuVectorTokens, or NINFER_GGUF_CPU_VECTOR_TOKENS clamped to
-// 1..kGgufCpuVectorTileTokens for an A/B run of the widths (the tile costs nothing at the widths a
-// call does not use). Resolved on first use and read-only after that, but see the setter.
-[[nodiscard]] int gguf_cpu_vector_tokens() noexcept;
-// Override the width for this process: a benchmark or test that sweeps the widths, which must put it
-// back. Reading it in a Program's hot path is the getter's job, not the setter's.
-void gguf_cpu_set_vector_tokens(int tokens) noexcept;
 
 // y[t * y_stride + r] = row r . x[t] for rows [row_begin, row_end) and every prepared token.
 void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,

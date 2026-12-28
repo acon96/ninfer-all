@@ -206,9 +206,9 @@ inline __m256i live_ints(const std::int32_t* from, int live) {
 }
 
 // The accumulators: four lane-quarter vectors a token, of an activation of at most
-// kGgufCpuVectorTileTokens tokens (gguf_expert_cpu.h). The width a call takes is the run-time
-// gguf_cpu_vector_tokens(), which rows_x86 holds the vector rows to.
-constexpr int kMaxTokens = kGgufCpuVectorTileTokens;
+// kGgufCpuVectorTokens tokens (gguf_expert_cpu.h): the vector rows hold an activation of at
+// most this width, and rows_x86 takes the scalar rows past it.
+constexpr int kMaxTokens = kGgufCpuVectorTokens;
 // A slice's product from its dots (decode_slice's factors f0, f1 and the activation's scale a):
 // Whole (f0 a) dot; Halves IQ2_XS's, IQ2_S's and IQ1_M's a fma(f0, dot0, f1 dot1); SixK Q6_K's
 // a (f0 dot0 + f1 dot1); Minimum Q4_K's and Q5_K's (f0 a) dot - f1 s and Delta IQ1_S's
@@ -1133,7 +1133,8 @@ void nvfp4_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begi
 // Every format's rows, from rows_scalar past the width in force or for a format without vector rows.
 inline void rows_x86(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                      float* y, std::size_t y_stride) {
-    if (x.tokens() > gguf_cpu_vector_tokens()) { return rows_scalar(w, x, row_begin, row_end, y, y_stride); }    switch (w.format) {
+    if (x.tokens() > kMaxTokens) { return rows_scalar(w, x, row_begin, row_end, y, y_stride); }
+    switch (w.format) {
     case QType::GGUF_IQ1_S: return iq_rows<QType::GGUF_IQ1_S>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_IQ1_M: return iq_rows<QType::GGUF_IQ1_M>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_IQ2_XXS:

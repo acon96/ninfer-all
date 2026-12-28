@@ -562,35 +562,6 @@ struct ExpertMisses::Impl {
                       });
         prefill_window = ExpertSplit::clamp_prefill_window(options.cpu_window);
         // A diagnostic route for the prompt share's job shape (an A/B run, not a product mode): a
-        // window as wide as the call gives every CPU expert one job holding all its pairs, so its
-        // weights cross the memory controllers once instead of once per window it takes a token in.
-        // The restructure to expert-major prompt jobs retires this.
-        if (const char* probe = std::getenv("NINFER_PREFILL_CPU_WINDOW");
-            probe != nullptr && probe[0] != '\0') {
-            const long requested = std::strtol(probe, nullptr, 10); // unset, 0 or a negative: unset
-            if (requested > 0) {
-                const std::uint32_t asked = ExpertSplit::clamp_prefill_window(
-                    requested > long(ExpertSplit::kPrefillWindowMax)
-                        ? ExpertSplit::kPrefillWindowMax
-                        : std::uint32_t(requested));
-                if (asked != prefill_window) {
-                    prefill_window = asked;
-                    ninfer::runtime::publish_diagnostic(
-                        options.diagnostic, DiagnosticLevel::Debug,
-                        "expert misses: NINFER_PREFILL_CPU_WINDOW runs the prompt share's CPU jobs "
-                        "in windows of %u tokens", prefill_window);
-                }
-            }
-        }
-        // The CPU rows' width, when the environment moves it off the default: it bounds both the
-        // prompt share's job blocks and every family's CPU products, so one build can A/B the widths.
-        if (const int width = ops::gguf_cpu_vector_tokens(); width != ops::kGgufCpuVectorTokens) {
-            ninfer::runtime::publish_diagnostic(
-                options.diagnostic, DiagnosticLevel::Debug,
-                "expert misses: NINFER_GGUF_CPU_VECTOR_TOKENS runs the CPU expert rows at %d tokens "
-                "a job (default %d, compiled tile %d)",
-                width, ops::kGgufCpuVectorTokens, ops::kGgufCpuVectorTileTokens);
-        }
         // The prompt share's cap on a call's compacted product rows.
         if (prefill_cpu) {
             prefill_pairs = std::min(
@@ -1353,8 +1324,7 @@ struct ExpertMisses::Impl {
     // activation buffers are kept in `pw_jobs` across windows and calls, and each expert's own
     // activation holds its own rows. A window as wide as the call is the expert-major shape: each
     // expert's tokens cross the bus once and its weights are read once per block of
-    // kGgufCpuVectorTokens of them (see NINFER_PREFILL_CPU_WINDOW). The block width is the run-time
-    // ops::gguf_cpu_vector_tokens() (NINFER_GGUF_CPU_VECTOR_TOKENS). Returns the CPU product
+    // kGgufCpuVectorTokens of them. Returns the CPU product
     // phases' microseconds (the planner's CPU time), the whole wall time and the busy window count;
     // `issue` (the GPU's rounds) runs during the first window's products.
     template <class Side>
@@ -1375,7 +1345,7 @@ struct ExpertMisses::Impl {
         // The parity of the plane the next window copies into, and of the one to compute: one
         // copy and one plane per window, so they stay in step whatever the windows take.
         std::uint32_t fill = 0, ready = 0;
-        const int vector_tokens = ops::gguf_cpu_vector_tokens();
+        const int vector_tokens = ops::kGgufCpuVectorTokens;
         const auto copy_window = [&](std::uint32_t w0) {
             const std::uint32_t w1 = std::min(tokens, w0 + win);
             CUDA_CHECK(cudaMemcpyAsync(planes + std::size_t(fill) * plane_bytes,

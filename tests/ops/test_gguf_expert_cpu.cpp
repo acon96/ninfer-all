@@ -1059,8 +1059,7 @@ void check_blocked(QType format, int rows, int k, int tokens, int width, std::mt
     GgufCpuActivation a(tokens, m.k);
     a.prepare_bf16(m.format, x.data(), m.k, tokens);
     gguf_cpu_rows(w, a, 0, m.rows, whole.data(), m.rows, GgufCpuBackend::Scalar);
-    const int was = gguf_cpu_vector_tokens();
-    gguf_cpu_set_vector_tokens(width); // blocks above the width in force would take the scalar rows too
+    // Blocks above the vector rows' width of 16 take the scalar rows, which give the same bits.
     for (const auto backend : {GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
                                GgufCpuBackend::Avx512Vnni}) {
         if (!gguf_cpu_backend_available(backend)) { continue; }
@@ -1081,7 +1080,6 @@ void check_blocked(QType format, int rows, int k, int tokens, int width, std::mt
                   << "x" << m.k << " in blocks of " << width << ": " << tokens
                   << " tokens equal the whole call, tiled and split alike\n";
     }
-    gguf_cpu_set_vector_tokens(was);
 }
 
 int main() {

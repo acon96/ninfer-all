@@ -7,10 +7,8 @@
 #include "ops/moe_experts/gguf_trellis.h"
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -702,37 +700,6 @@ bool gguf_cpu_backend_avx2(GgufCpuBackend backend) noexcept {
            selected == GgufCpuBackend::Avx512Vnni;
 }
 
-namespace {
-// The vector rows' width in force, 0 until resolved. Two threads resolving at once compute the same
-// value, so the race is benign; the setter is for a benchmark or test that sweeps the widths.
-std::atomic<int> vector_tokens{0};
-
-int clamp_vector_tokens(int tokens) noexcept {
-    return tokens < 1 ? 1 : tokens > kGgufCpuVectorTileTokens ? kGgufCpuVectorTileTokens : tokens;
-}
-
-int resolve_vector_tokens() noexcept {
-    const char* requested = std::getenv("NINFER_GGUF_CPU_VECTOR_TOKENS");
-    if (requested == nullptr || requested[0] == '\0') { return kGgufCpuVectorTokens; }
-    char* end          = nullptr;
-    const long asked   = std::strtol(requested, &end, 10);
-    if (end == requested || asked <= 0) { return kGgufCpuVectorTokens; } // not a number: the default
-    return clamp_vector_tokens(int(asked));
-}
-} // namespace
-
-int gguf_cpu_vector_tokens() noexcept {
-    int tokens = vector_tokens.load(std::memory_order_relaxed);
-    if (tokens == 0) {
-        tokens = resolve_vector_tokens();
-        vector_tokens.store(tokens, std::memory_order_relaxed);
-    }
-    return tokens;
-}
-
-void gguf_cpu_set_vector_tokens(int tokens) noexcept {
-    vector_tokens.store(clamp_vector_tokens(tokens), std::memory_order_relaxed);
-}
 
 GgufCpuBackend gguf_cpu_rows_backend(QType format, GgufCpuBackend backend) noexcept {
     const GgufCpuBackend selected = gguf_cpu_backend_selected(backend);
@@ -895,7 +862,8 @@ GgufCpuActivation GgufCpuActivation::window(int token_begin, int count) const {
     view.groups_   = groups_;
     view.tokens_   = count;
     view.format_   = format_;
-    view.codes_w        = codes_.data() + std::size_t(token_begin) * k_;
+    view.stride_   = stride_;
+    view.codes_w        = codes_.data() + std::size_t(token_begin) * stride_;
     view.scales_w       = scales_.data() + std::size_t(token_begin) * groups_;
     view.value_sums_w   = value_sums_.data() + std::size_t(token_begin) * groups_;
     view.sums_w         = sums_.data() + std::size_t(token_begin) * groups_;
@@ -913,7 +881,7 @@ void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_b
     // on another's, so the tiles equal the whole call (test_gguf_expert_cpu's blocked-versus-whole
     // cases), and the vector rows keep their rate past the width instead of the scalar rows taking
     // the whole call an order of magnitude slower a token. No caller has to cut one itself.
-    const int width = gguf_cpu_vector_tokens();
+    const int width = kGgufCpuVectorTokens;
     if (x.tokens() > width) {
         for (int begin = 0; begin < x.tokens(); begin += width) {
             const int count = std::min(width, x.tokens() - begin);

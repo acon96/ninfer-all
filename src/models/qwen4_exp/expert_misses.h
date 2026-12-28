@@ -152,7 +152,6 @@ struct MissOptions {
     // compacted products stay one buffer. ExpertSplit::kPrefillWindowMin..kPrefillWindowMax;
     // 0: ExpertSplit::kPrefillWindowDefault. An expert's weights are read once per window it takes
     // a token in, so a window as wide as the call gives one job per expert, its weights read once:
-    // NINFER_PREFILL_CPU_WINDOW forces a width for A/B runs of that shape.
     std::uint32_t cpu_window     = 64;
     // Receives the prompt share's per-call debug line (experts taken, pairs, bytes avoided,
     // D2H/H2D bytes, microseconds). Empty: no line.
