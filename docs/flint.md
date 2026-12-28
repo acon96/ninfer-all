@@ -550,6 +550,9 @@ rounds and the growing KV):
   12,032 routed experts.
 - **CPU share.** Of the misses of a decode or verification call or a short prompt, CPU threads
   compute a share from the stored blocks while the GPU copies and runs the rest (`--expert-dma-share`, `auto` by default;
+  a single-chunk prompt's wide call may instead leave a share of every missing expert to CPU
+  threads in token windows, `--expert-prefill-cpu-share`, off by default, on host or disk experts,
+  not with `--tensor-parallel`
   `--expert-cpu-threads`). The CPU computes SwiGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
   fixed-point sums, so outputs do not depend on the split. A call of 9 to 64 tokens (decode,

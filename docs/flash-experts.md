@@ -672,8 +672,9 @@ AVX2's rows on one thread and +2.6% (-0.1% to +33.6%) on eight (2026-11-27). Q2_
 ### The prompt-width share
 
 `--expert-prefill-cpu-share auto|0..1` (off by default; Qwen3.8-Flash-Next and Qwen4-35B-A3B with
-GGUF host experts and staged misses, Mistral 5 with host or disk experts, DeepSeek-V4.1 with host
-or disk experts and no tensor parallelism) gives a single-chunk prompt's wide call a share of *every* missing
+GGUF host experts and staged misses, Mistral 5 with host or disk experts, DeepSeek-V4.1, Flint,
+Gemma 4 and Inkling 2 with host or disk experts and no tensor parallelism) gives a single-chunk
+prompt's wide call a share of *every* missing
 expert to the CPU, not only the few-pair ones: a prompt chunk routes enough pairs per expert that
 the matrix kernel's arithmetic no longer matches the CPU's vector products, so under this option the
 prompt's last bits may differ from a share-off run. A fixed share (for example `0.25`) picks the
