@@ -3,6 +3,7 @@
 #include <ninfer/engine_options.h>
 
 #include "core/expert_disk.h"
+#include "core/expert_split.h"
 #include "core/expert_route_bias.h"
 #include "core/expert_tier.h"
 
@@ -123,6 +124,16 @@ public:
     }
 };
 
+// --expert-prefill-cpu-share: the share 0..1 of a prompt call's wide call's missing experts the
+// CPU computes in the delivery's token windows. Unset and not balancing: off. A fitted split
+// takes no share until the fit has seen enough prompt calls.
+struct PromptCpuOptions {
+    std::optional<float> share;
+    bool balance = false;
+    // Receives the prompt share's per-call debug line.
+    DiagnosticObserver diagnostic;
+};
+
 struct ExpertCpuOptions {
     ExpertCpuProducts* products = nullptr; // null: the GPU copies every miss
     std::size_t input_bytes = 0, product_bytes = 0;
@@ -163,6 +174,25 @@ struct ExpertCpuOptions {
     // Empty: no line.
     DiagnosticObserver diagnostic;
 };
+
+// The prompt-window geometry of a family's CPU products: `hidden` wide, routing `top_k` a
+// token, products `row_bytes` a pair, inputs of `input_strides` bytes a token, whole calls of
+// at most `over_tokens` tokens. Sets the prompt fields of `cpu` from `prompt`, and raises its
+// product buffer to `product_bytes` (the compacted products of a whole chunk, capped).
+inline void set_prompt_window(ExpertCpuOptions& cpu, const PromptCpuOptions& prompt, int hidden,
+                              int top_k, std::uint32_t row_bytes,
+                              std::vector<std::uint32_t> input_strides, std::uint32_t over_tokens,
+                              std::uint64_t product_bytes) {
+    cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
+    cpu.prompt_top_k  = std::uint32_t(top_k);
+    cpu.prompt_row_bytes = row_bytes;
+    cpu.prompt_input_stride = std::move(input_strides);
+    cpu.prompt_over_tokens  = over_tokens;
+    cpu.prompt_share        = prompt.share;
+    cpu.prompt_balance      = prompt.balance;
+    cpu.diagnostic          = prompt.diagnostic;
+    cpu.product_bytes = std::max(cpu.product_bytes, product_bytes);
+}
 
 struct ExpertDeliveryOptions {
     std::uint32_t pair_capacity = 0;

@@ -292,9 +292,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_cpu_threads = hybrid.cpu_threads;
-    executor.expert_prefill_cpu_share   = hybrid.prefill_cpu_share;
-    executor.expert_prefill_cpu_balance = hybrid.prefill_cpu_balance;
-    executor.diagnostic                 = options.diagnostic_observer;
+    executor.prompt_cpu = {hybrid.prefill_cpu_share,
+        hybrid.prefill_cpu_balance, options.diagnostic_observer};
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
     executor.sampled_drafts     = options.gumbel_sampling;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN

@@ -10,6 +10,7 @@
 #include "core/image_blocks.h"
 #include "core/pdl_scope.h"
 #include "core/pinned_memory.h"
+#include "core/prompt_fixed_merge.h"
 #include "core/prompt_span.h"
 #include "core/qtype.h"
 #include "core/tensor_parallel.h"
@@ -926,7 +927,7 @@ struct Executor::Impl {
                                                             int(config.moe_intermediate_size));
             }
             const bool prompt_share_on =
-                options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance;
+                options.prompt_cpu.share || options.prompt_cpu.balance;
             if (computes && (options.expert_dma_share.value_or(0.0F) < 1 || prompt_share_on)) {
                 cpu_experts = std::make_unique<CpuExperts>(std::move(cpu_layers), hidden,
                     int(config.moe_intermediate_size), int(config.top_k_experts));
@@ -942,15 +943,14 @@ struct Executor::Impl {
                 transport.cpu.balance       = !options.expert_dma_share;
                 transport.cpu.threads       = options.expert_cpu_threads;
                 if (prompt_share_on) {
-                    transport.cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
-                    transport.cpu.prompt_top_k = config.top_k_experts;
-                    transport.cpu.prompt_row_bytes = std::uint32_t(hidden * 8);
-                    transport.cpu.prompt_input_stride = {
-                        std::uint32_t(hidden * 2), std::uint32_t(config.top_k_experts * 4)};
-                    transport.cpu.prompt_over_tokens = std::uint32_t(CpuExperts::kMaxTokens);
-                    transport.cpu.prompt_share   = options.expert_prefill_cpu_share;
-                    transport.cpu.prompt_balance = options.expert_prefill_cpu_balance;
-                    transport.cpu.diagnostic     = options.diagnostic;
+                    set_prompt_window(
+                        transport.cpu, options.prompt_cpu, hidden, int(config.top_k_experts),
+                        std::uint32_t(hidden * 8),
+                        {std::uint32_t(hidden * 2), std::uint32_t(config.top_k_experts * 4)},
+                        std::uint32_t(CpuExperts::kMaxTokens),
+                        std::min<std::size_t>(std::size_t(options.prefill_chunk) *
+                                                  config.top_k_experts * hidden * 8,
+                                              128ULL << 20));
                 }
             }
             for (const auto& source : sources) { delivered_experts += source.experts.size(); }
@@ -2317,7 +2317,7 @@ struct Executor::Impl {
         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
         const bool prompt_cpu =
             cpu_experts && !vector && t > CpuExperts::kMaxTokens && p.delivery_layer >= 0 &&
-            (options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance);
+            (options.prompt_cpu.share || options.prompt_cpu.balance);
         if (quantize) { gguf::quantize_vector_activation(x, hidden, t, nullptr, act, stream); }
         if (model.expert_parallel()) {
             experts_parallel(p, x, act, ids, weights, t, combine, mlp);
@@ -2421,14 +2421,9 @@ struct Executor::Impl {
         if (prompt_cpu) {
             // The GPU's pairs' rows and the CPU's compacted window products meet in the same exact
             // fixed-point sums, as a vector call's two stages' do.
-            auto* fixed = static_cast<unsigned long long*>(
-                workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
-            CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream));
-            gguf::add_weighted_rows(fixed, combine.moe_rows, weights, call->run_ids, pairs, k,
-                                       hidden, stream);
-            gguf::add_fixed_scatter(fixed, call->products, call->scatter, call->scatter_rows,
-                                       pairs, k, hidden, stream);
-            combine.moe_fixed = fixed;
+            combine.moe_fixed = prompt_fixed_merge(*workspace, combine.moe_rows, weights,
+                                                   call->run_ids, call->products, call->scatter,
+                                                   call->scatter_rows, pairs, k, hidden, stream);
         } else {
             combine.moe_weights = weights;
             combine.top_k       = k;

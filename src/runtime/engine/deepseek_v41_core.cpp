@@ -385,9 +385,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.expert_dma_share   = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads = hybrid.cpu_threads;
-    executor.expert_prefill_cpu_share   = hybrid.prefill_cpu_share;
-    executor.expert_prefill_cpu_balance = hybrid.prefill_cpu_balance;
-    executor.diagnostic                 = options.diagnostic_observer;
+    executor.prompt_cpu = {hybrid.prefill_cpu_share,
+        hybrid.prefill_cpu_balance, options.diagnostic_observer};
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.record_expert_profile     = !hybrid.record_profile.empty();

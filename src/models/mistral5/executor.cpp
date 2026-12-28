@@ -845,7 +845,7 @@ struct Core : Products {
                 pools > 1 ? shared_pool_threads(pools, options.expert_cpu_threads)
                           : std::vector<std::uint32_t>{options.expert_cpu_threads};
             const bool prompt_share_on =
-                options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance;
+                options.prompt_cpu.share || options.prompt_cpu.balance;
             if (dma_share < 1 || prompt_share_on) {
                 const int most = std::max(kSharedTokens, narrow_tokens());
                 cpu_experts = std::make_unique<CpuExperts>(latent, width, routes, model.tiled,
@@ -853,22 +853,17 @@ struct Core : Products {
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
                 // A prompt call's compacted products: the share's rows of a whole chunk, capped.
-                transport.cpu.product_bytes = std::max(
-                    CpuExperts::product_bytes(latent, most, routes),
-                    std::min<std::size_t>(std::size_t(options.prefill_chunk) * routes * latent * 2,
-                                          128ULL << 20));
+                transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
                 transport.cpu.share         = 1.0 - double(dma_share);
                 transport.cpu.balance       = !options.expert_dma_share;
                 transport.cpu.threads       = threads[0];
                 if (prompt_share_on) {
-                    transport.cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
-                    transport.cpu.prompt_top_k      = std::uint32_t(routes);
-                    transport.cpu.prompt_row_bytes  = std::uint32_t(latent * 2);
-                    transport.cpu.prompt_input_stride = {std::uint32_t(latent * 2)};
-                    transport.cpu.prompt_over_tokens = std::uint32_t(most);
-                    transport.cpu.prompt_share       = options.expert_prefill_cpu_share;
-                    transport.cpu.prompt_balance     = options.expert_prefill_cpu_balance;
-                    transport.cpu.diagnostic         = options.diagnostic;
+                    set_prompt_window(
+                        transport.cpu, options.prompt_cpu, latent, routes,
+                        std::uint32_t(latent * 2), {std::uint32_t(latent * 2)},
+                        std::uint32_t(most),
+                        std::min<std::size_t>(std::size_t(options.prefill_chunk) * routes * latent * 2,
+                                              128ULL << 20));
                 }
             }
             delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
@@ -891,14 +886,12 @@ struct Core : Products {
                     peer.cpu.balance       = !options.expert_dma_share;
                     peer.cpu.threads       = threads[r];
                     if (prompt_share_on) {
-                        peer.cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
-                        peer.cpu.prompt_top_k      = std::uint32_t(routes);
-                        peer.cpu.prompt_row_bytes  = std::uint32_t(latent * 2);
-                        peer.cpu.prompt_input_stride = {std::uint32_t(latent * 2)};
-                        peer.cpu.prompt_over_tokens = std::uint32_t(most);
-                        peer.cpu.prompt_share       = options.expert_prefill_cpu_share;
-                        peer.cpu.prompt_balance     = options.expert_prefill_cpu_balance;
-                        peer.cpu.diagnostic         = options.diagnostic;
+                        set_prompt_window(
+                            peer.cpu, options.prompt_cpu, latent, routes,
+                            std::uint32_t(latent * 2), {std::uint32_t(latent * 2)},
+                            std::uint32_t(most),
+                            std::min<std::size_t>(std::size_t(options.prefill_chunk) * routes * latent * 2,
+                                                  128ULL << 20));
                     }
                     // Each pool on cores of its own, the first device's first.
                     peer.cpu.first_core =
@@ -1954,7 +1947,7 @@ struct Core : Products {
     // The prompt share (--expert-prefill-cpu-share): the CPU operands pass on every call the CPU
     // can serve, prompt-width calls in the delivery's token windows.
     bool prompt_share_on() const {
-        return options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance;
+        return options.prompt_cpu.share || options.prompt_cpu.balance;
     }
 
     int narrow_tokens() const { return (kernels::grouped_pairs - 1) / routes; }

@@ -16,6 +16,7 @@
 #include "core/weight_view.h"
 #include "core/cpu_spin_pool.h"
 #include "core/host_copy.h"
+#include "core/prompt_fixed_merge.h"
 #include "core/prompt_span.h"
 #include "models/deepseek_v41/cpu_experts.h"
 #include "models/deepseek_v41/first_token_experts.h"
@@ -1912,28 +1913,21 @@ struct Executor::Impl {
             to.cpu.threads       = cpu_threads[pool];
             to.cpu.first_core    = std::accumulate(cpu_threads.begin(),
                                                    cpu_threads.begin() + std::ptrdiff_t(pool), 0U);
-            if (options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance) {
+            if (options.prompt_cpu.share || options.prompt_cpu.balance) {
                 // The prompt share (--expert-prefill-cpu-share): a prompt call's misses take the
-                // delivery's token windows beside the decode split above. A prompt chunk's
-                // inputs and the share's compacted products size the buffers.
-                const std::size_t chunk = options.prefill_chunk;
+                // delivery's token windows beside the decode split above.
                 to.cpu.input_bytes = std::max(
                     to.cpu.input_bytes,
                     CpuExperts::prompt_input_bytes(hidden, int(config.top_k_experts),
-                                                   int(chunk)));
-                to.cpu.product_bytes = std::max(
-                    to.cpu.product_bytes,
-                    std::min<std::size_t>(chunk * config.top_k_experts * hidden * 8,
-                                          128ULL << 20));
-                to.cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
-                to.cpu.prompt_top_k = config.top_k_experts;
-                to.cpu.prompt_row_bytes = std::uint32_t(hidden * 8);
-                to.cpu.prompt_input_stride = {
-                    std::uint32_t(hidden * 2), std::uint32_t(config.top_k_experts * 4), 4};
-                to.cpu.prompt_over_tokens = std::uint32_t(CpuExperts::kMaxTokens);
-                to.cpu.prompt_share   = options.expert_prefill_cpu_share;
-                to.cpu.prompt_balance = options.expert_prefill_cpu_balance;
-                to.cpu.diagnostic     = options.diagnostic;
+                                                   int(options.prefill_chunk)));
+                set_prompt_window(to.cpu, options.prompt_cpu, hidden, int(config.top_k_experts),
+                                  std::uint32_t(hidden * 8),
+                                  {std::uint32_t(hidden * 2),
+                                   std::uint32_t(config.top_k_experts * 4), 4},
+                                  std::uint32_t(CpuExperts::kMaxTokens),
+                                  std::min<std::size_t>(std::size_t(options.prefill_chunk) *
+                                                            config.top_k_experts * hidden * 8,
+                                                        128ULL << 20));
             }
         };
         if (root) {
@@ -4218,7 +4212,7 @@ struct Executor::Impl {
         const bool cpu = cpu_experts && vector && t <= CpuExperts::kMaxTokens;
         const bool prompt_cpu =
             cpu_experts && !vector && t > CpuExperts::kMaxTokens && p.delivery_layer >= 0 &&
-            (options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance);
+            (options.prompt_cpu.share || options.prompt_cpu.balance);
         // The shared expert reads the routed experts' activation where its own products would
         // quantize x the same way: up to 8 tokens.
         const void* narrow_xq = t <= gguf::kMaxVectorColumns ? xq : nullptr;
@@ -4319,13 +4313,9 @@ struct Executor::Impl {
         if (prompt_cpu) {
             // The GPU's pairs' rows and the CPU's compacted window products meet in the same exact
             // fixed-point sums, as a vector call's two stages' do.
-            auto* fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
-            CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream));
-            gguf::add_weighted_rows(fixed, rows, weights, call->run_ids, pairs, k, hidden,
-                                       stream);
-            gguf::add_fixed_scatter(fixed, call->products, call->scatter, call->scatter_rows,
-                                       pairs, k, hidden, stream);
-            combine.fixed = fixed;
+            combine.fixed = prompt_fixed_merge(*workspace, rows, weights, call->run_ids,
+                                               call->products, call->scatter, call->scatter_rows,
+                                               pairs, k, hidden, stream);
         } else {
             combine.rows    = rows;
             combine.weights = weights;
