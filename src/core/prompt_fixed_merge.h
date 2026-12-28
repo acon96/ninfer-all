@@ -7,6 +7,7 @@
 // sum, so the adds are atomic (gguf::add_weighted_rows, gguf::add_fixed_scatter).
 
 #include "core/arena.h"
+#include "core/device_launch.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_runtime.h>
@@ -24,8 +25,9 @@ namespace ninfer {
     auto* fixed      = static_cast<unsigned long long*>(
         space.alloc_bytes(std::size_t(tokens) * hidden * 8).data);
     CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(tokens) * hidden * 8, stream));
-    gguf::add_weighted_rows(fixed, rows, weights, run_ids, pairs, top_k, hidden, stream);
-    gguf::add_fixed_scatter(fixed, products, scatter, scatter_rows, pairs, top_k, hidden, stream);
+    ops::gguf::add_weighted_rows(fixed, rows, weights, run_ids, pairs, top_k, hidden, stream);
+    ops::gguf::add_fixed_scatter(fixed, products, scatter, scatter_rows, pairs, top_k, hidden,
+                                 stream);
     return fixed;
 }
 
