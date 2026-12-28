@@ -37,16 +37,18 @@ public:
     [[nodiscard]] static std::size_t product_bytes(int latent, int tokens, int routes);
 
     [[nodiscard]] bool supports(std::size_t layer) const override;
-    // A prompt-width call's misses compute in the delivery's token windows (compute_window()).
-    // Only where every bank is MXFP4: a bank of other blocks has no window path.
-    [[nodiscard]] bool prompt_windowed() const override;
+    // A prompt-width call's misses compute in the delivery's token windows (compute_window()):
+    // MXFP4 banks on the cpu_rows phases, other ggml blocks on the q8_1 rows of compute_blocks.
+    [[nodiscard]] bool prompt_windowed() const override { return true; }
 
     Done compute(const Work& work) override;
     // One window (ExpertCpuProducts::compute_window()): the tokens [token_begin, token_end)'s BF16
     // latents at work.inputs ([window tokens][latent]), the CPU pairs' products compacted into
     // work.products in the window's pair order (row i of work.scatter), as the whole-call
-    // compute() gives them per pair.
+    // compute() gives them per pair. A bank of other blocks takes the q8_1 rows instead
+    // (compute_window_blocks).
     Done compute_window(const Work& work) override;
+    Done compute_window_blocks(const Work& work);
 
 private:
     // Up to kCpuColumns pairs of one expert, whose rows are decoded once.

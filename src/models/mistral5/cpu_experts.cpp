@@ -127,12 +127,6 @@ bool CpuExperts::supports(std::size_t layer) const {
                               ops::gguf_cpu_supported(formats_[layer].down));
 }
 
-bool CpuExperts::prompt_windowed() const {
-    return std::none_of(formats_.begin(), formats_.end(),
-                        [](const Formats& f) { return f.up != QType::GGUF_MXFP4 ||
-                                                       f.down != QType::GGUF_MXFP4; });
-}
-
 ExpertCpuProducts::Done CpuExperts::compute_blocks(const Work& work) {
     using Clock          = std::chrono::steady_clock;
     const auto started   = Clock::now();
@@ -337,9 +331,7 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
     if (tokens <= 0 || from >= to || (to - from) % routes != 0 || work.experts.empty()) {
         throw std::invalid_argument("Mistral 5 CPU experts: a window of whole tokens");
     }
-    if (blocks(work.layer)) {
-        throw std::invalid_argument("Mistral 5 CPU experts: a window of a GGUF bank's layer");
-    }
+    if (blocks(work.layer)) { return compute_window_blocks(work); }
     const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);
     inputs_.resize(std::size_t(tokens) * latent);
     const auto converted = Clock::now();
@@ -437,6 +429,122 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
             ExpertCpuPhases{.quantize = quantize_us, .gate_up = gate_up_us, .middle = 0,
                             .down     = down_us},
             std::uint32_t(groups_.size()), widest};
+}
+
+
+ExpertCpuProducts::Done CpuExperts::compute_window_blocks(const Work& work) {
+    using Clock          = std::chrono::steady_clock;
+    const auto started   = Clock::now();
+    const Formats format = formats_[work.layer];
+    const int pairs = int(work.ids.size()), latent = latent_, width = width_;
+    const int from   = std::max(0, work.token_begin * routes_);
+    const int to     = std::min(pairs, work.token_end * routes_);
+    const int tokens = work.token_end - work.token_begin;
+    if (tokens <= 0 || from >= to || (to - from) % routes_ != 0 || work.experts.empty()) {
+        throw std::invalid_argument("Mistral 5 CPU experts: a window of whole tokens");
+    }
+    const auto* values   = reinterpret_cast<const std::uint16_t*>(work.inputs);
+    const auto row_bytes = [](QType type, int k) {
+        const auto shape = gguf_block_shape(type);
+        return std::int64_t(k) / shape.elements * shape.bytes;
+    };
+    // The window's CPU pairs in ascending order: product row i is the i-th of them, as the
+    // delivery's scatter maps them.
+    is_cpu_.assign(std::size_t(*std::max_element(work.experts.begin(), work.experts.end())) + 1, 0);
+    for (const auto e : work.experts) { is_cpu_[std::size_t(e)] = 1; }
+    std::vector<int> row_of(std::size_t(to - from), -1);
+    int prod_rows = 0, widest = 0;
+    for (int p = from; p < to; ++p) {
+        const std::int32_t e = work.ids[std::size_t(p)];
+        if (e >= 0 && std::size_t(e) < is_cpu_.size() && is_cpu_[std::size_t(e)]) {
+            row_of[std::size_t(p - from)] = prod_rows++;
+        }
+    }
+    const std::size_t count = work.experts.size();
+    if (jobs_.size() < count) { jobs_.resize(count); }
+    std::vector<RowPart> parts;
+    const auto setup = Clock::now();
+    for (std::size_t i = 0; i < count; ++i) {
+        Job& job = jobs_[i];
+        if (work.blobs[i].size() < 2) {
+            throw std::invalid_argument("Mistral 5 CPU experts: an expert without its blobs");
+        }
+        job.up   = reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]);
+        job.down = reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]);
+        job.pairs.clear();
+        for (int p = from; p < to; ++p) {
+            if (work.ids[std::size_t(p)] == work.experts[i]) { job.pairs.push_back(p); }
+        }
+        const int columns = int(job.pairs.size());
+        widest            = std::max(widest, columns);
+        job.input.fit(columns, latent);
+        job.middle.fit(columns, width);
+        job.input.reset(format.up, columns);
+        for (int c = 0; c < columns; ++c) {
+            job.input.quantize_bf16(c,
+                                    values + std::size_t(job.pairs[std::size_t(c)] / routes_ -
+                                                         work.token_begin) *
+                                                 latent,
+                                    0, job.input.groups());
+        }
+        job.middle.reset(format.down, columns);
+        job.rows.resize(std::size_t(columns) * std::max(width, latent));
+        job.activated.resize(std::size_t(columns) * width);
+        parts.push_back({width, ExpertSplit::cpu_work(1.0, columns)});
+    }
+    const double quantize_us =
+        std::chrono::duration<double, std::micro>(Clock::now() - setup).count();
+    const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
+    // Quanta of 32 rows: the middles' quantization groups lie in one task.
+    auto tasks = row_tasks(parts, threads, 32);
+    const auto up_begun = Clock::now();
+    run(work.pool, tasks.size(), [&](std::size_t index) {
+        const RowTask& task = tasks[index];
+        Job& job            = jobs_[task.part];
+        const ops::GgufCpuMatrix w{format.up, job.up, row_bytes(format.up, latent), width, latent};
+        ops::gguf_cpu_rows(w, job.input, task.begin, task.end, job.rows.data(), std::size_t(width),
+                           backend_);
+        for (std::size_t c = 0; c < job.pairs.size(); ++c) {
+            const float* row = job.rows.data() + c * width;
+            auto* out        = job.activated.data() + c * width;
+            for (int r = task.begin; r < task.end; ++r) {
+                out[r] = std::uint16_t(
+                    std::bit_cast<std::uint32_t>(bf16_value(expert_relu2(row[r]))) >> 16);
+            }
+            job.middle.quantize_bf16(int(c), out, task.begin / 32, task.end / 32);
+        }
+    });
+    const double gate_up_us = std::chrono::duration<double, std::micro>(
+        (work.pool ? work.pool->finished() : Clock::now()) - up_begun).count();
+    parts.clear();
+    for (std::size_t i = 0; i < count; ++i) {
+        parts.push_back({latent, ExpertSplit::cpu_work(1.0, int(jobs_[i].pairs.size()))});
+    }
+    tasks = row_tasks(parts, threads, kRowQuantum);
+    const auto down_begun = Clock::now();
+    auto* products = reinterpret_cast<std::uint16_t*>(work.products);
+    run(work.pool, tasks.size(), [&](std::size_t index) {
+        const RowTask& task = tasks[index];
+        Job& job            = jobs_[task.part];
+        const ops::GgufCpuMatrix w{format.down, job.down, row_bytes(format.down, width), latent,
+                                   width};
+        ops::gguf_cpu_rows(w, job.middle, task.begin, task.end, job.rows.data(),
+                           std::size_t(latent), backend_);
+        for (std::size_t c = 0; c < job.pairs.size(); ++c) {
+            const float* row = job.rows.data() + c * latent;
+            auto* out        = products + std::size_t(row_of[std::size_t(job.pairs[c]) - from]) *
+                                                 latent;
+            for (int r = task.begin; r < task.end; ++r) {
+                out[r] = std::uint16_t(std::bit_cast<std::uint32_t>(bf16_value(row[r])) >> 16);
+            }
+        }
+    });
+    const double down_us = std::chrono::duration<double, std::micro>(
+        (work.pool ? work.pool->finished() : Clock::now()) - down_begun).count();
+    return {std::size_t(prod_rows) * latent * 2, quantize_us + gate_up_us + down_us,
+            ExpertCpuPhases{.quantize = quantize_us, .gate_up = gate_up_us, .middle = 0,
+                            .down     = down_us},
+            std::uint32_t(count), widest};
 }
 
 } // namespace ninfer::models::mistral5
