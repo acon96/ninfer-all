@@ -192,6 +192,16 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                     "(--kv-dtype bf16, the default, only)");
     }
     const auto& hybrid = options.hybrid_experts;
+    const bool prompt_share = hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance;
+    if (options.tensor_parallel && prompt_share) {
+        throw std::invalid_argument(
+            "DeepSeek-V4.1 prompt CPU sharing does not support --tensor-parallel");
+    }
+    if (prompt_share && options.expert_residency == ExpertResidency::Disk &&
+        (!hybrid.dma_share || *hybrid.dma_share >= 1.0F)) {
+        throw std::invalid_argument(
+            "DeepSeek-V4.1 disk prompt CPU sharing requires a fixed --expert-dma-share below 1");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument("DeepSeek-V4.1 has no mapped misses, tail skip, prefill buffers "

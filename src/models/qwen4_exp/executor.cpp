@@ -8604,9 +8604,10 @@ struct Executor::Impl {
         const auto missing = m.latent_banks(call.missing_banks);
         std::int32_t products = 0;
         if (wide) {
-            products = misses->stage_wide(layer, s, [&](const Tensor& missing_ids) {
-                ops::moe_latent_gguf_add(stage, missing_ids, weights, missing, ws, s);
-            });
+            products = misses->stage_wide(
+                layer, s, prompt_experts(), [&](const Tensor& missing_ids) {
+                    ops::moe_latent_gguf_add(stage, missing_ids, weights, missing, ws, s);
+                });
         } else {
             misses->await(layer, s);
             ops::moe_latent_gguf_add(stage, call.missing_ids, weights, missing, ws, s);
@@ -8926,8 +8927,8 @@ struct Executor::Impl {
                     mixed, ws, s, top, m.banks().input_signs, rotated, m.rotation_block);
                 ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                           m.cached(), ws, s);
-                const std::int32_t computed =
-                    misses->stage_wide(layer, s, [&](const Tensor& missing_ids) {
+                const std::int32_t computed = misses->stage_wide(
+                    layer, s, prompt_experts(), [&](const Tensor& missing_ids) {
                         ops::moe_experts_gguf_add(stage, mixed, missing_ids, weights, nullptr,
                                                   call.missing_banks, ws, s);
                     });
@@ -10363,6 +10364,14 @@ struct Executor::Impl {
         if (served_by_misses(t)) { synchronize_ranks(); }
     }
 
+    // Whether this is a lone, eligible prompt for prompt CPU sharing. Ordinary staged-miss
+    // eligibility is independent of this marker: a wide decode or verification can use the same
+    // misses without taking prompt-window arithmetic.
+    [[nodiscard]] bool prompt_experts() const {
+        return span_lone && !verifying &&
+               (prompt_pass || branch_origin != nullptr || span_call != SpanCall::None);
+    }
+
     // Whether the staged misses serve a pass of `t` tokens: a decode step, a verification up to
     // their widest call, the joint one of all sequences included, or a prompt chunk up to
     // prompt_miss_tokens. A wider pass copies its layers' missing experts into the slot pools
@@ -10370,7 +10379,7 @@ struct Executor::Impl {
     [[nodiscard]] bool served_by_misses(std::int32_t t) const {
         return misses && (t <= kVectorTokens || (verifying && std::uint32_t(t) <= miss_tokens) ||
                           std::uint32_t(t) <= prompt_miss_tokens ||
-                          (prefill_share && span_lone));
+                          (prefill_share && prompt_experts()));
     }
 
     // Whether a prompt chunk of `t` tokens takes the staged misses rather than the slot pool.
@@ -11097,6 +11106,10 @@ struct Executor::Impl {
                   std::span<const char> wanted, std::uint32_t logit_rows,
                   const SequenceState* hinted, std::span<const std::int32_t> next,
                   SpanCut cut = {}, const ScoreRows& score = {}) {
+        struct SpanLoneReset {
+            bool& value;
+            ~SpanLoneReset() { value = true; }
+        } reset{span_lone};
         span_lone = chunks.size() == 1;
         const std::size_t n = chunks.back().at + std::size_t(chunks.back().count);
         // Packed prompts of a few tokens each run through the misses whatever the span's length.

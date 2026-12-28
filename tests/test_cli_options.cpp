@@ -438,6 +438,18 @@ int run_tests() {
             }), "CLI accepted an invalid prompt CPU share");
         }
     }
+    {
+        const auto numeric_after_auto = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+            "--expert-prefill-cpu-share", "auto", "--expert-prefill-cpu-share", "0.25"});
+        const auto auto_after_numeric = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+            "--expert-prefill-cpu-share", "0.25", "--expert-prefill-cpu-share", "auto"});
+        failures += check(numeric_after_auto.hybrid_experts.prefill_cpu_share == 0.25F &&
+                              !numeric_after_auto.hybrid_experts.prefill_cpu_balance,
+                          "a numeric prompt share did not replace automatic balancing");
+        failures += check(!auto_after_numeric.hybrid_experts.prefill_cpu_share &&
+                              auto_after_numeric.hybrid_experts.prefill_cpu_balance,
+                          "automatic prompt sharing did not replace a numeric share");
+    }
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-residency",
                              "host", "--expert-host-mib", "0"}).hybrid_experts.host_bytes == 0ULL &&
                           rejects([&] {

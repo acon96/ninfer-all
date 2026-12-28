@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/gpu_socket.h"
-#include "ninfer/engine_options.h"
+#include "ninfer/diagnostics.h"
 
 #include <cstdarg>
 #include <cstdio>

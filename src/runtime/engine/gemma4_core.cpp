@@ -176,6 +176,10 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
             "--adaptive-mtp requires --spec mtp, dflash, dspark or dspine");
     }
     const auto& hybrid = options.hybrid_experts;
+    if (options.tensor_parallel && (hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument(
+            "Gemma 4 prompt CPU sharing does not support --tensor-parallel");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument("Gemma 4 has no mapped misses, tail skip, prefill buffers or "

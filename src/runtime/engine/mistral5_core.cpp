@@ -113,10 +113,12 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     check_expert_route_bias(options);
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads || !hybrid.record_profile.empty() ||
-         (!hybrid.routing_profile.empty() && !hot))) {
-        throw std::invalid_argument("Expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk), except "
-                                    "a profile for --expert-placement hot");
+         (!hybrid.routing_profile.empty() && !hot) || hybrid.prefill_cpu_share ||
+         hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument(
+            "Expert DMA shares, CPU threads, prompt shares and routing profiles require host or "
+            "disk experts (--expert-residency host|disk), except a profile for "
+            "--expert-placement hot");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_values(options));

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ninfer/engine_options.h>
+#include <ninfer/diagnostics.h>
 
 #include "core/expert_disk.h"
 #include "core/expert_split.h"

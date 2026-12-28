@@ -3912,8 +3912,9 @@ struct Executor::Impl {
         // cross the bus window by window, and the GPU's stage runs the call's ids with the CPU's
         // pairs left out (Call::run_ids). Only the GGUF matrix path takes it.
         const bool prompt_cpu =
-            cpu_experts && !vector && t > CpuExperts::kMaxTokens && p.delivery_layer >= 0 &&
-            !p.bf16 && !p.mxfp8 && !p.tcq &&
+            cpu_experts && delivery != nullptr && p.delivery_layer >= 0 &&
+            cpu_experts->supports(std::size_t(p.delivery_layer)) && !vector &&
+            t > CpuExperts::kMaxTokens && !p.bf16 && !p.mxfp8 && !p.tcq &&
             (options.prompt_cpu.share || options.prompt_cpu.balance);
         std::optional<ExpertDelivery::Call> call;
         if (delivery) {

@@ -283,6 +283,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
+    if (text.latent_moe.has_value() &&
+        (options.hybrid_experts.prefill_cpu_share || options.hybrid_experts.prefill_cpu_balance)) {
+        throw std::invalid_argument(
+            "prompt CPU sharing does not support latent MoE experts");
+    }
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
     if (options.prefill_stall_budget_ms != 0) {

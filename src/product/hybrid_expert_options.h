@@ -112,6 +112,7 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
     } else if (option == "--expert-prefill-cpu-share") {
         const std::string text(value());
         if (text == "auto") {
+            out.prefill_cpu_share.reset();
             out.prefill_cpu_balance = true;
             return true;
         }
@@ -123,6 +124,7 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
                 "--expert-prefill-cpu-share takes a finite value in 0..1 or auto");
         }
         out.prefill_cpu_share = share;
+        out.prefill_cpu_balance = false;
     } else if (option == "--expert-cpu-threads") {
         const std::string text(value());
         std::uint32_t threads = 0;

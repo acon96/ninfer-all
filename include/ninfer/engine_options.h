@@ -4,6 +4,7 @@
 // model suspension, expert and n-gram residency, and EngineOptions itself.
 
 #include "ninfer/base.h"
+#include "ninfer/diagnostics.h"
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/startup.h"
@@ -232,27 +233,6 @@ struct SpeculativeOptions {
     static constexpr std::uint32_t kNarrowLookupDraftTokens    = 3;
     static constexpr std::uint32_t kAutomaticLookupNgram       = 8;
     static constexpr std::uint32_t kAutomaticCopyNgram         = 24;
-};
-
-enum class DiagnosticLevel : std::uint8_t {
-    Debug,
-    Info,
-    Warning,
-    Error,
-};
-
-// One runtime diagnostic from the Engine: the device route profile it installs, recovery from out
-// of memory or a failed worker step, and context stores rebuilt after that recovery.
-struct Diagnostic {
-    DiagnosticLevel level = DiagnosticLevel::Info;
-    std::string message;
-};
-
-struct DiagnosticObserver {
-    // Receives every diagnostic, from the worker thread or the constructing one; the product
-    // decides which levels to show. Without a callback, Info and above go to stderr. Callback
-    // exceptions are ignored so a logging failure cannot disturb execution.
-    std::function<void(const Diagnostic& diagnostic)> callback;
 };
 
 // Prefix-cache implementation selected at Engine construction. Legacy is the owner/checkpoint

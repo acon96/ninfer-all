@@ -51,6 +51,19 @@ using kernels::B;
 using Tokens  = std::span<const std::int32_t>;
 using Indices = std::span<const std::uint32_t>;
 
+// Prompt entry points are nested in scoring and branch forwarding. Preserve the previous state and
+// restore it on every exit, including an invalid length or a CUDA error.
+class PromptingGuard {
+public:
+    explicit PromptingGuard(bool& flag)
+        : flag_(flag), previous_(std::exchange(flag, true)) {}
+    ~PromptingGuard() { flag_ = previous_; }
+
+private:
+    bool& flag_;
+    bool previous_;
+};
+
 void check_blas(cublasStatus_t status) {
     if (status != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error(std::string("Mistral 5 projection failed, ") +
@@ -1944,10 +1957,12 @@ struct Core : Products {
     // short prompt or the verifications of several requests then bring only the experts they route
     // to, less the CPU's share, instead of whole blocks.
     bool staged(int n) const { return narrow(n) || (n <= kSharedTokens && shares_misses()); }
-    // The prompt share (--expert-prefill-cpu-share): the CPU operands pass on every call the CPU
-    // can serve, prompt-width calls in the delivery's token windows.
-    bool prompt_share_on() const {
-        return options.prompt_cpu.share || options.prompt_cpu.balance;
+    // The prompt share applies only to an actual prompt call wider than the family's whole-call
+    // limit. Shorter calls keep the ordinary decode/verification sharing decision.
+    bool prompt_window_share_on(int n) const {
+        const int over_tokens = std::max(kSharedTokens, narrow_tokens());
+        return prompting && n > over_tokens &&
+               (options.prompt_cpu.share || options.prompt_cpu.balance);
     }
 
     int narrow_tokens() const { return (kernels::grouped_pairs - 1) / routes; }
@@ -1995,7 +2010,7 @@ struct Core : Products {
         if (delivery) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(latent, n)};
             call = delivery->begin(l.bank, held, n * routes, stream,
-                                   cpu_experts && (staged(n) || prompt_share_on())
+                                   cpu_experts && (staged(n) || prompt_window_share_on(n))
                                        ? std::span(&input, 1)
                                        : std::span<const ExpertDelivery::Input>());
         }
@@ -2082,7 +2097,7 @@ struct Core : Products {
             // part before the reply (the other devices' pairs' rows there are not read).
             const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
             const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream,
-                                                peer.cpu && (staged(n) || prompt_share_on())
+                                                peer.cpu && (staged(n) || prompt_window_share_on(n))
                                                     ? std::span(&in, 1)
                                                     : std::span<const ExpertDelivery::Input>());
             held_products(l, *peer.delivery, c, int(last - first), mine,
@@ -3235,9 +3250,8 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
 
 void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
     (*impl_)([&](auto& p) {
-        p.prompting = true;
+        PromptingGuard prompting(p.prompting);
         p.prompt(slot, input, rows);
-        p.prompting = false;
     });
 }
 
@@ -3261,6 +3275,7 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
         }
         const auto sealed = s.sealed;
         std::uint32_t row = 0;
+        PromptingGuard prompting(p.prompting);
         for (auto n : lengths) {
             p.prompt(slot, input.first(n), 1, row++);
             p.copy(p.branch, s.recurrence);
@@ -3281,12 +3296,11 @@ void Executor::forward_prompt_branches(std::uint32_t slot, Tokens prompt, Tokens
 void Executor::forward_pieces(std::span<const Piece> pieces) {
     (*impl_)([&](auto& p) {
         std::uint32_t row = 0;
-        p.prompting       = true;
+        PromptingGuard prompting(p.prompting);
         for (const auto& piece : pieces) {
             p.prompt(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
             row += piece.logits;
         }
-        p.prompting = false;
     });
 }
 

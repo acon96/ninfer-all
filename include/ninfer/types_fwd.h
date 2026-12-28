@@ -44,14 +44,16 @@ enum class StartupProgressUnit : std::uint8_t;
 struct StartupEvent;
 struct StartupObserver;
 
+// ninfer/diagnostics.h
+enum class DiagnosticLevel : std::uint8_t;
+struct Diagnostic;
+struct DiagnosticObserver;
+
 // ninfer/engine_options.h
 struct KvCapacityPolicy;
 struct KvHostTier;
 struct KvRecallOptions;
 struct SpeculativeOptions;
-enum class DiagnosticLevel : std::uint8_t;
-struct Diagnostic;
-struct DiagnosticObserver;
 enum class ContextCacheMode : std::uint8_t;
 class PrefixCacheSaveControl;
 struct HybridPrefixCacheOptions;

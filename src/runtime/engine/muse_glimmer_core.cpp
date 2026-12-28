@@ -65,7 +65,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         hybrid.cpu_threads != 0 || !hybrid.routing_profile.empty() ||
         !hybrid.record_profile.empty() || hybrid.mapped_misses || hybrid.tail_skip_rank != 0 ||
         hybrid.prefill_buffers != 0 || hybrid.adaptive_cache || hybrid.experts_per_token ||
-        hybrid.route_bias != 0 || options.expert_cache_bytes.has_value()) {
+        hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance || hybrid.route_bias != 0 ||
+        options.expert_cache_bytes.has_value()) {
         throw std::invalid_argument("Muse Glimmer is dense: it takes no expert options");
     }
     // The release's drafter is the artifact's `dflash2` component; a context lookup verifies beside

@@ -419,7 +419,9 @@ struct WideFixture {
     }
 
     WideFixture(DeviceContext& device, double cpu_share, bool mixed, const DiskMode& disk,
-                std::optional<bool> copy_kernel, std::uint64_t slots = 0) {
+                std::optional<bool> copy_kernel, std::uint64_t slots = 0,
+                double prefill_cpu_share = 0.0, int token_count = 0) {
+        const int tokens = token_count == 0 ? kTokens : token_count;
         MissLayer layer;
         layer.rank    = 0;
         layer.experts = kExperts;
@@ -453,19 +455,20 @@ struct WideFixture {
         gate_table.fill(0);
         layer.gate_table = static_cast<const void* const*>(gate_table.p);
         if (slots != 0) { add_cache(device, layer, slots); }
-        std::vector<std::int32_t> routed(std::size_t(kTop) * kTokens);
-        for (int j = 0; j < kTokens; ++j) {
+        std::vector<std::int32_t> routed(std::size_t(kTop) * tokens);
+        for (int j = 0; j < tokens; ++j) {
             for (int i = 0; i < kTop; ++i) { routed[std::size_t(j * kTop + i)] = route(mixed, j, i); }
         }
         ids = DeviceBuffer(routed.size() * 4);
         ids.copy_from_host(routed.data(), routed.size() * 4);
-        input = DeviceBuffer(std::size_t(kHidden) * 2 * kTokens);
+        input = DeviceBuffer(std::size_t(kHidden) * 2 * tokens);
         input.fill(0);
         MissOptions options;
-        options.token_capacity = kTokens;
-        options.cpu_share      = cpu_share;
-        options.cpu_threads    = 2;
-        options.staging_bytes  = 0; // the least: two of the largest experts a half
+        options.token_capacity   = tokens;
+        options.cpu_share        = cpu_share;
+        options.prefill_cpu_share = prefill_cpu_share;
+        options.cpu_threads      = 2;
+        options.staging_bytes    = 0; // the least: two of the largest experts a half
         if (disk.mirror) { options.disk.mirror = mirror; }
         options.disk.direct      = disk.direct ? ExpertDirect::On : ExpertDirect::Off;
         options.disk.host_window = disk.direct;
@@ -624,7 +627,7 @@ void wide_call(DeviceContext& device, cudaStream_t stream, double cpu_share, boo
     std::int32_t computed = 0;
     {
         Watchdog guard(label + ": the rounds");
-        computed = f.misses->stage_wide(0, stream, [&](const Tensor& missing_ids) {
+        computed = f.misses->stage_wide(0, stream, false, [&](const Tensor& missing_ids) {
             CUDA_CHECK(cudaStreamSynchronize(stream)); // the round's copies have landed
             std::vector<std::int32_t> round(cached.size());
             CUDA_CHECK(cudaMemcpy(round.data(), missing_ids.data, round.size() * 4,
@@ -762,6 +765,30 @@ void wide_call(DeviceContext& device, cudaStream_t stream, double cpu_share, boo
     f.misses->raise_failure();
 }
 
+// The explicit prompt marker, not the call width, selects the prompt-window CPU path. The same
+// 65-token call is run once as a non-prompt wide call and once as a prompt; only the latter may
+// copy its input plane through the prompt windows.
+std::uint64_t prompt_window_bytes(DeviceContext& device, cudaStream_t stream, bool prompt) {
+    constexpr int tokens = int(kCpuMissTokens) + 1;
+    WideFixture f(device, 0.0, false, {}, false, 0, 1.0, tokens);
+    const Tensor routed(f.ids.p, DType::I32, {kTop, tokens});
+    const Tensor m(f.input.p, DType::BF16, {kHidden, tokens});
+    (void)f.misses->begin(0, routed, m, tokens, ops::GgufMoeWeights{}, stream);
+    f.misses->stage_wide(0, stream, prompt, [](const Tensor&) {});
+    f.misses->raise_failure();
+    return f.misses->stats().prompt_d2h_bytes;
+}
+
+void prompt_gate(DeviceContext& device, cudaStream_t stream) {
+    Watchdog guard("prompt window gate");
+    constexpr int tokens = int(kCpuMissTokens) + 1;
+    const std::uint64_t nonprompt = prompt_window_bytes(device, stream, false);
+    const std::uint64_t prompt = prompt_window_bytes(device, stream, true);
+    expect(nonprompt == 0, "a non-prompt wide call takes no prompt-window D2H copies");
+    expect(prompt == std::uint64_t(tokens) * kHidden * 2,
+           "a marked prompt copies every input window, including its short final window");
+}
+
 // Misses beside a cache with `slots` free slots, two of three experts in a file.
 void cached_calls(DeviceContext& device, cudaStream_t stream, double cpu_share, std::uint64_t slots,
                   const std::string& label, std::optional<bool> copy_kernel) {
@@ -830,7 +857,7 @@ void cached_calls(DeviceContext& device, cudaStream_t stream, double cpu_share, 
     std::array<int, kExperts> rounds_of{};
     {
         Watchdog guard(label + ": the wide call");
-        (void)f.misses->stage_wide(0, stream, [&](const Tensor& missing_ids) {
+        (void)f.misses->stage_wide(0, stream, false, [&](const Tensor& missing_ids) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             std::vector<std::int32_t> round(std::size_t(kTop) * tokens);
             CUDA_CHECK(cudaMemcpy(round.data(), missing_ids.data, round.size() * 4,
@@ -1158,6 +1185,7 @@ int run() {
         eager_late(f, stream, true, "registered pages, mixed CPU and kernel copies");
     }
     rotated_products(device, stream);
+    prompt_gate(device, stream);
     // The copies a narrow call takes: the one the environment forces, else the copy kernel and,
     // where copies do not queue behind one another, the copy engine too.
     std::vector<std::optional<bool>> copies;

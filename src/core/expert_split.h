@@ -45,11 +45,11 @@ public:
                                         std::size_t gpu_least = 0);
     // Prompt width (a single-chunk prompt's wide call): the split whose copies and CPU products
     // -- plus the call's activation and product traffic on the bus, D2H for the copied input and
-    // H2D for the CPU's pairs at the product width `hidden` -- end soonest. `d2h_megabytes`, when
+    // H2D for the CPU's pairs at `product_row_bytes` -- end soonest. `d2h_megabytes`, when
     // non-empty, holds for each suffix start g (pairs' order, most paired first, size `pairs.size()
     // + 1`) the megabytes the activation copies of the CPU experts [g, n) transfer -- the busy
     // token windows' BF16 planes (prompt_d2h_suffix); empty charges the whole input plane
-    // `tokens * hidden * 2` for every split. A split whose saved expert bytes are less than the
+    // `tokens * input_width * 2` for every split. A split whose saved expert bytes are less than the
     // traffic it adds never pays (the byte ceiling, the design's T*): it is skipped whatever the
     // times, and with every split skipped by it the CPU takes none -- the share disables itself
     // above the byte threshold, probe or no probe. A split past the CPU ceiling (a stale slow
@@ -57,7 +57,8 @@ public:
     // machine. The CPU's time may not exceed the GPU's by more than a small margin even on stale
     // lines. The first `gpu_least` stay on the GPU; `pairs` most first, as cpu_count.
     [[nodiscard]] std::size_t cpu_count_prompt(std::span<const int> pairs, double megabytes,
-                                               std::uint32_t tokens, int hidden,
+                                               std::uint32_t tokens, int input_width,
+                                               std::uint32_t product_row_bytes,
                                                std::size_t gpu_least = 0,
                                                std::span<const double> d2h_megabytes = {});
     // The prompt call's activation D2H megabytes for each candidate split: offsets[i]..offsets[i+1)

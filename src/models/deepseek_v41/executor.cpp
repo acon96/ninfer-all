@@ -1889,10 +1889,24 @@ struct Executor::Impl {
                                   std::int64_t(b.up_row_bytes)});
             computes = computes || CpuExperts::computes(cpu_layers.back(), hidden, width);
         }
-        const bool cpu_share =
-            computes && (options.expert_dma_share
-                             ? dma_share < 1
-                             : model.expert_residency() == ExpertResidency::Host);
+        const bool prompt_share = options.prompt_cpu.share || options.prompt_cpu.balance;
+        const bool prompt_cpu_allowed =
+            model.expert_residency() == ExpertResidency::Host ||
+            (model.expert_residency() == ExpertResidency::Disk && options.expert_dma_share &&
+             dma_share < 1);
+        if (prompt_share && !prompt_cpu_allowed) {
+            throw std::invalid_argument(
+                "DeepSeek-V4.1: prompt CPU sharing requires host experts, or disk experts with a "
+                "fixed --expert-dma-share below 1");
+        }
+        if (prompt_share && !computes) {
+            throw std::invalid_argument(
+                "DeepSeek-V4.1: prompt CPU sharing needs a CPU-compatible GGUF expert bank");
+        }
+        const bool decode_cpu_share = options.expert_dma_share
+                                          ? dma_share < 1
+                                          : model.expert_residency() == ExpertResidency::Host;
+        const bool cpu_share = computes && (decode_cpu_share || prompt_share);
         const bool root = last > first;
         const std::uint32_t pools =
             std::max(1U, (root ? 1U : 0U) +
@@ -4211,8 +4225,9 @@ struct Executor::Impl {
         // (Call::run_ids).
         const bool cpu = cpu_experts && vector && t <= CpuExperts::kMaxTokens;
         const bool prompt_cpu =
-            cpu_experts && !vector && t > CpuExperts::kMaxTokens && p.delivery_layer >= 0 &&
-            (options.prompt_cpu.share || options.prompt_cpu.balance);
+            cpu_experts && delivery != nullptr && p.delivery_layer >= 0 &&
+            cpu_experts->supports(std::size_t(p.delivery_layer)) && !vector &&
+            t > CpuExperts::kMaxTokens && (options.prompt_cpu.share || options.prompt_cpu.balance);
         // The shared expert reads the routed experts' activation where its own products would
         // quantize x the same way: up to 8 tokens.
         const void* narrow_xq = t <= gguf::kMaxVectorColumns ? xq : nullptr;

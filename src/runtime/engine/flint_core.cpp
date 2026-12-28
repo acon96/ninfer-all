@@ -117,6 +117,10 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     }
     const models::flint::KvFormat flint_kv = models::flint::kv_format(options.kv_cache);
     const auto& hybrid = options.hybrid_experts;
+    if (options.tensor_parallel && (hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument(
+            "Flint prompt CPU sharing does not support --tensor-parallel");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument("Flint has no mapped misses, tail skip, prefill buffers or "

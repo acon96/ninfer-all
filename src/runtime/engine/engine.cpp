@@ -1748,6 +1748,10 @@ public:
         }
         // Native Qwen3.5 MoE host or disk experts: the CPU computes a share of a call's misses,
         // the GPU's products bit for bit. Routing profiles fill and record their cache.
+        if (options.hybrid_experts.prefill_cpu_share || options.hybrid_experts.prefill_cpu_balance) {
+            throw std::invalid_argument(
+                "prompt CPU sharing is not implemented for this model family");
+        }
         if (options.hybrid_experts.mapped_misses || options.hybrid_experts.tail_skip_rank != 0 ||
             options.hybrid_experts.prefill_buffers != 0 || options.hybrid_experts.adaptive_cache) {
             throw std::invalid_argument(
@@ -1755,10 +1759,13 @@ public:
                 "Qwen3.8-Flash-Next host or disk experts");
         }
         runtime::check_expert_route_bias(options);
-        if ((options.hybrid_experts.dma_share || options.hybrid_experts.cpu_threads != 0) &&
+        if ((options.hybrid_experts.dma_share || options.hybrid_experts.cpu_threads != 0 ||
+             options.hybrid_experts.prefill_cpu_share ||
+             options.hybrid_experts.prefill_cpu_balance) &&
             options.expert_residency == ExpertResidency::Device) {
-            throw std::invalid_argument("expert DMA shares and CPU threads require host or disk "
-                                        "experts (--expert-residency host|disk)");
+            throw std::invalid_argument(
+                "expert DMA shares, CPU threads and prompt shares require host or disk "
+                "experts (--expert-residency host|disk)");
         }
         if ((!options.hybrid_experts.routing_profile.empty() ||
              !options.hybrid_experts.record_profile.empty()) &&

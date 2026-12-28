@@ -5,6 +5,7 @@
 // not recompile the code of the others (scripts/check-include-boundaries.py).
 
 #include "ninfer/base.h"
+#include "ninfer/diagnostics.h"
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/model_enums.h"

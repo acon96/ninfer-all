@@ -304,6 +304,8 @@ struct ExpertMisses::Impl {
         const void* wide_input = nullptr;
         std::unique_ptr<PinnedHostBuffer> host_pw;
         std::array<cudaEvent_t, 2> win_copied{};
+        std::array<cudaEvent_t, 2> win_copy_begun{};
+        std::array<std::uint64_t, 2> win_copy_bytes{};
         // The call's prompt-share traffic so far: activations copied D2H and compacted products
         // copied H2D, added to the request-log counters when the call ends.
         std::uint64_t prompt_d2h = 0, prompt_h2d = 0;
@@ -607,8 +609,8 @@ struct ExpertMisses::Impl {
                 rank.host_pw = std::make_unique<PinnedHostBuffer>(
                     2 * std::size_t(prefill_window) * kMaxHidden * 2);
                 for (int w = 0; w < 2; ++w) {
-                    CUDA_CHECK(cudaEventCreateWithFlags(&rank.win_copied[std::size_t(w)],
-                                                        cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventCreate(&rank.win_copied[std::size_t(w)]));
+                    CUDA_CHECK(cudaEventCreate(&rank.win_copy_begun[std::size_t(w)]));
                 }
                 rank.window_copies = create_copy_stream();
             }
@@ -646,8 +648,7 @@ struct ExpertMisses::Impl {
                 if (options.cpu_balance) { CUDA_CHECK(cudaEventCreate(&rank.copying)); }
                 CUDA_CHECK(cudaEventCreateWithFlags(&rank.copied, timing));
             }
-            if ((options.cpu_balance || (prefill_cpu && options.prefill_balance)) && cpu &&
-                max_rounds > 0) {
+            if (options.cpu_balance && max_rounds > 0) {
                 CUDA_CHECK(cudaEventCreate(&rank.wide_copying));
                 CUDA_CHECK(cudaEventCreate(&rank.wide_copied));
             }
@@ -706,6 +707,9 @@ struct ExpertMisses::Impl {
             if (rank.wide_copying) { cudaEventDestroy(rank.wide_copying); }
             if (rank.wide_copied) { cudaEventDestroy(rank.wide_copied); }
             for (cudaEvent_t event : rank.win_copied) {
+                if (event) { cudaEventDestroy(event); }
+            }
+            for (cudaEvent_t event : rank.win_copy_begun) {
                 if (event) { cudaEventDestroy(event); }
             }
             for (cudaEvent_t event : rank.round_copied) {
@@ -1134,7 +1138,7 @@ struct ExpertMisses::Impl {
             tasks.size(),
             [&](std::size_t index) {
                 const RowTask& task = tasks[index];
-                auto& job           = cpu_experts[task.part];
+                auto& job           = jobs[task.part];
                 ops::gguf_cpu_rows(cpu_matrix(down_p, job, 2), job.middle, task.begin, task.end,                                   products + std::size_t(job.first) * hidden, hidden, backend);
                 if (!layer.expert_scales.empty()) {
                     const float scale = layer.expert_scales[3 * std::size_t(job.expert) + 2];
@@ -1348,13 +1352,15 @@ struct ExpertMisses::Impl {
         const int vector_tokens = ops::kGgufCpuVectorTokens;
         const auto copy_window = [&](std::uint32_t w0) {
             const std::uint32_t w1 = std::min(tokens, w0 + win);
+            CUDA_CHECK(cudaEventRecord(rank.win_copy_begun[fill], rank.window_copies));
             CUDA_CHECK(cudaMemcpyAsync(planes + std::size_t(fill) * plane_bytes,
                                        static_cast<const std::byte*>(source) +
                                            std::size_t(w0) * hidden * 2,
                                        std::size_t(w1 - w0) * hidden * 2, cudaMemcpyDeviceToHost,
                                        rank.window_copies));
+            rank.win_copy_bytes[fill] = std::uint64_t(w1 - w0) * hidden * 2;
             CUDA_CHECK(cudaEventRecord(rank.win_copied[fill], rank.window_copies));
-            rank.prompt_d2h += std::uint64_t(w1 - w0) * hidden * 2;
+            rank.prompt_d2h += rank.win_copy_bytes[fill];
             fill ^= 1U;
         };
         // The call's input is the stream's device memory: the copies wait for the split, which
@@ -1416,6 +1422,16 @@ struct ExpertMisses::Impl {
             }
             if (active > 0) {
                 CUDA_CHECK(ninfer::wait_for_event(rank.win_copied[ready]));
+                if (options.prefill_balance && rank.win_copy_bytes[ready] != 0) {
+                    float milliseconds = 0;
+                    if (cudaEventElapsedTime(&milliseconds, rank.win_copy_begun[ready],
+                                             rank.win_copied[ready]) == cudaSuccess) {
+                        rank.prompt_split.copied(double(rank.win_copy_bytes[ready]) / 1e6,
+                                                 std::max(0.5, 1e3 * double(milliseconds)));
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
                 auto side = [&] {
                     if (first_run) { first_run = false; issue(); }
                 };
@@ -1955,7 +1971,7 @@ struct ExpertMisses::Impl {
         return call;
     }
 
-    std::int32_t stage_wide(std::size_t index, cudaStream_t stream,
+    std::int32_t stage_wide(std::size_t index, cudaStream_t stream, bool prompt_call,
                             const std::function<void(const Tensor&)>& stage) {
         if (capturing(stream)) { throw std::logic_error("expert misses: a wide call runs eagerly"); }
         const auto started     = std::chrono::steady_clock::now();
@@ -1971,10 +1987,6 @@ struct ExpertMisses::Impl {
                 float milliseconds = 0;
                 CUDA_CHECK(cudaEventElapsedTime(&milliseconds, rank.wide_copying, rank.wide_copied));
                 rank.wide_split.copied(rank.wide_megabytes, 1e3 * double(milliseconds));
-                // The link's line serves the prompt share too: the same bus carries it.
-                if (prefill_cpu && options.prefill_balance) {
-                    rank.prompt_split.copied(rank.wide_megabytes, 1e3 * double(milliseconds));
-                }
             } else {
                 (void)cudaGetLastError();
             }
@@ -2000,7 +2012,7 @@ struct ExpertMisses::Impl {
         std::size_t cpu_count = 0;
         // Experts in the files reach it too: they go before the pinned ones of few pairs.
         const bool legacy = rank.host_m && tokens <= cpu_tokens && wide_cpu() && cpu_capable(layer);
-        const bool prompt = prefill_cpu && !legacy && tokens > cpu_tokens &&
+        const bool prompt = prompt_call && prefill_cpu && !legacy && tokens > cpu_tokens &&
                             layer.latent_width == 0 && wide_cpu() && cpu_capable(layer) &&
                             rank.wide_input != nullptr;
         if (legacy) {
@@ -2067,7 +2079,8 @@ struct ExpertMisses::Impl {
                 for (const auto& entry : order) { megabytes += expert_megabytes(layer, entry.second); }
                 if (!order.empty()) { megabytes /= double(order.size()); }
                 cpu_count = rank.prompt_split.cpu_count_prompt(
-                    uses, megabytes, tokens, layer.projections[2].rows, 0, d2h_mb);
+                    uses, megabytes, tokens, layer.projections[2].rows,
+                    std::uint32_t(layer.projections[2].rows) * 4, 0, d2h_mb);
             }
             // The call's compacted products must fit the product buffer: the share gives way from
             // its most-paired expert first.
@@ -2349,9 +2362,10 @@ ExpertMisses::Call ExpertMisses::begin(std::size_t layer, const Tensor& ids, con
     return impl_->begin(layer, ids, m, tokens, banks, stream);
 }
 void ExpertMisses::await(std::size_t layer, cudaStream_t stream) { impl_->await(layer, stream); }
-std::int32_t ExpertMisses::stage_wide(std::size_t layer, cudaStream_t stream,
-                                      const std::function<void(const Tensor& missing_ids)>& stage) {
-    return impl_->stage_wide(layer, stream, stage);
+std::int32_t ExpertMisses::stage_wide(
+    std::size_t layer, cudaStream_t stream, bool prompt,
+    const std::function<void(const Tensor& missing_ids)>& stage) {
+    return impl_->stage_wide(layer, stream, prompt, stage);
 }
 void ExpertMisses::keep_alive() { impl_->keep_alive(); }
 

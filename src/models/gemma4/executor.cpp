@@ -2316,8 +2316,9 @@ struct Executor::Impl {
         // stage runs the call's ids with the CPU's pairs left out (Call::run_ids).
         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
         const bool prompt_cpu =
-            cpu_experts && !vector && t > CpuExperts::kMaxTokens && p.delivery_layer >= 0 &&
-            (options.prompt_cpu.share || options.prompt_cpu.balance);
+            cpu_experts && delivery != nullptr && p.delivery_layer >= 0 &&
+            cpu_experts->supports(std::size_t(p.delivery_layer)) && !vector &&
+            t > CpuExperts::kMaxTokens && (options.prompt_cpu.share || options.prompt_cpu.balance);
         if (quantize) { gguf::quantize_vector_activation(x, hidden, t, nullptr, act, stream); }
         if (model.expert_parallel()) {
             experts_parallel(p, x, act, ids, weights, t, combine, mlp);

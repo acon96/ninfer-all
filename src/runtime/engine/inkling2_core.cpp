@@ -180,6 +180,10 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     }
     (void)models::inkling2::kv_format(options.kv_cache); // refuses, by name, one it does not store
     const auto& hybrid = options.hybrid_experts;
+    if (options.tensor_parallel && (hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument(
+            "Inkling 2 prompt CPU sharing does not support --tensor-parallel");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument("Inkling 2 has no mapped misses, tail skip, prefill buffers or "

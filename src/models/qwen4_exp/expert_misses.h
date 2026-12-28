@@ -46,7 +46,7 @@
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/expert_location.h"
-#include "ninfer/engine_options.h"
+#include "ninfer/diagnostics.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include <array>
@@ -235,14 +235,15 @@ public:
     // experts the GPU runs into device memory, straight into a cache slot when the tier admits it,
     // else into a half of the staging, a round of experts at a time, while CPU threads compute the
     // others (up to kCpuMissTokens tokens: a share of those with at most
-    // ops::kGgufMoeVectorPairs pairs; wider prompt calls a share of every missing expert with
-    // MissOptions::prefill_cpu_share). `stage` enqueues on `stream` a round's products over
-    // Call::missing_banks; `missing_ids` lists the round's pairs (-1 for the others). A round's
+    // ops::kGgufMoeVectorPairs pairs; wider calls explicitly marked as prompts take a share of
+    // every missing expert with MissOptions::prefill_cpu_share). `prompt` is the executor's lone,
+    // eligible prompt-share state, not a width inference. `stage` enqueues on `stream` a round's products
+    // over Call::missing_banks; `missing_ids` lists the round's pairs (-1 for the others). A round's
     // copies wait for the products of the round before it in the same half. Returns the pairs the
     // CPU computed, whose products Call::products holds once this returns (add them with
     // ops::moe_experts_gguf_add_products); 0 when none.
     [[nodiscard]] std::int32_t stage_wide(
-        std::size_t layer, cudaStream_t stream,
+        std::size_t layer, cudaStream_t stream, bool prompt,
         const std::function<void(const Tensor& missing_ids)>& stage);
     // Keeps the service (and the CPU workers) spinning for kMissKeepAlive; a pass calls it before
     // its first layer. Rethrows a service failure. Asleep, the service still looks for requests

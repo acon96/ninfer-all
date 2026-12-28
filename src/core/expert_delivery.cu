@@ -468,6 +468,8 @@ struct ExpertDelivery::Impl {
     Storage win_scatter, win_rows, run_ids_dev;
     cudaStream_t win_copies = nullptr;
     std::array<cudaEvent_t, 2> win_copied{};
+    std::array<cudaEvent_t, 2> win_copy_begun{};
+    std::array<std::uint64_t, 2> win_copy_bytes{};
     std::size_t call_prompt_missing = 0; // the call's misses the prompt planner considered
     std::uint64_t call_prompt_d2h = 0;
     std::vector<std::uint8_t> pw_busy;
@@ -1015,9 +1017,8 @@ struct ExpertDelivery::Impl {
                 // The prompt windows' D2H copies: a stream of their own, so a window never waits
                 // behind the round's expert copies.
                 CUDA_CHECK(cudaStreamCreateWithFlags(&win_copies, cudaStreamNonBlocking));
-                for (auto& event : win_copied) {
-                    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-                }
+                for (auto& event : win_copied) { CUDA_CHECK(cudaEventCreate(&event)); }
+                for (auto& event : win_copy_begun) { CUDA_CHECK(cudaEventCreate(&event)); }
             }
             if (copy_kernel) {
                 // A list holds every expert of a layer and a round's, every layer's table, and the
@@ -1073,6 +1074,7 @@ struct ExpertDelivery::Impl {
             if (ahead_copies) { cudaStreamDestroy(ahead_copies); }
             if (win_copies) { cudaStreamDestroy(win_copies); }
             for (auto& event : win_copied) { if (event) { cudaEventDestroy(event); } }
+            for (auto& event : win_copy_begun) { if (event) { cudaEventDestroy(event); } }
             throw;
         }
     }
@@ -1105,6 +1107,7 @@ struct ExpertDelivery::Impl {
             if (stream) { cudaStreamDestroy(stream); }
         }
         for (auto& event : win_copied) { if (event) { cudaEventDestroy(event); } }
+        for (auto& event : win_copy_begun) { if (event) { cudaEventDestroy(event); } }
     }
 
     void check() const {
@@ -2287,8 +2290,8 @@ struct ExpertDelivery::Impl {
                 const int hidden = int(prompt_stride / 2);
                 const auto d2h_mb = ExpertSplit::prompt_d2h_suffix(
                     offsets, expert_tokens, tokens, prompt_window, hidden);
-                count = prompt_split.cpu_count_prompt(uses, layer.megabytes, tokens, hidden, 0,
-                                                      d2h_mb);
+                count = prompt_split.cpu_count_prompt(uses, layer.megabytes, tokens, hidden,
+                                                      options.cpu.prompt_row_bytes, 0, d2h_mb);
             }
         } else if (options.cpu.prompt_share) {
             count = std::min(order.size(),
@@ -2460,6 +2463,7 @@ struct ExpertDelivery::Impl {
             const std::uint32_t w1 = std::min(tokens, w0 + win);
             std::size_t off       = 0;
             std::uint64_t bytes   = 0;
+            CUDA_CHECK(cudaEventRecord(win_copy_begun[fill], win_copies));
             for (std::size_t i = 0; i < prompt_strides.size(); ++i) {
                 const std::uint64_t stride = prompt_strides[i];
                 if (stride == 0) { continue; }
@@ -2468,9 +2472,11 @@ struct ExpertDelivery::Impl {
                 CUDA_CHECK(cudaMemcpyAsync(planes + std::size_t(fill) * plane + off, from,
                                            std::size_t(w1 - w0) * stride, cudaMemcpyDeviceToHost,
                                            win_copies));
-                off += std::size_t(win) * stride;
+                // Inputs are packed by their actual window slices, including a short final window.
+                off += std::size_t(w1 - w0) * stride;
                 bytes += std::size_t(w1 - w0) * stride;
             }
+            win_copy_bytes[fill] = bytes;
             CUDA_CHECK(cudaEventRecord(win_copied[fill], win_copies));
             call_prompt_d2h += bytes;
             fill ^= 1U;
@@ -2496,6 +2502,17 @@ struct ExpertDelivery::Impl {
             while (next < windows && pw_busy[std::size_t(next)] == 0) { ++next; }
             if (next < windows) { copy_window(next * win); }
             CUDA_CHECK(ninfer::wait_for_event(win_copied[ready]));
+            if (options.cpu.prompt_balance && win_copy_bytes[ready] != 0) {
+                float milliseconds = 0;
+                if (cudaEventElapsedTime(&milliseconds, win_copy_begun[ready],
+                                         win_copied[ready]) == cudaSuccess) {
+                    // The same bus line prices the window's D2H input and its compacted H2D rows.
+                    prompt_split.copied(double(win_copy_bytes[ready]) / 1e6,
+                                        std::max(0.5, 1e3 * double(milliseconds)));
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
             const std::uint32_t at = rows;
             for (std::uint32_t p = w0 * top; p < w1 * top; ++p) {
                 const std::int32_t e = ids[p];
@@ -2896,10 +2913,6 @@ struct ExpertDelivery::Impl {
             const double copy_us = 1e3 * double(milliseconds);
             split.copied(double(delta.copied_bytes - copied_before) / 1e6,
                          std::max(copy_us - std::max(share_read_us, 0.0), 0.5 * copy_us));
-            if (prompt_call) {
-                prompt_split.copied(double(delta.copied_bytes - copied_before) / 1e6,
-                                    std::max(copy_us - std::max(share_read_us, 0.0), 0.5 * copy_us));
-            }
         }
         delta.service_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
@@ -3048,6 +3061,7 @@ struct ExpertDelivery::Impl {
         }
         discard_transfers();
         ahead.bank = -1;
+        if (win_copies) { ninfer::wait_for_stream(win_copies); }
         if (request && (request->flags & kReplayed)) {
             // The captured decode finishes safely; the caller checks before publishing output.
             fail_lists(*request);
@@ -3106,15 +3120,18 @@ struct ExpertDelivery::Impl {
     // Before a graph whose calls are replayed: every eager call's post work is done and its copies
     // have landed, as nothing issued beside the graph's waits may run before the graph ends.
     void settle() {
-        if (!copy_kernel || !side_copies.load(std::memory_order_acquire)) { return; }
         DeviceBinding bind(rank.device);
+        if (!copy_kernel || !side_copies.load(std::memory_order_acquire)) {
+            if (win_copies) { CUDA_CHECK(ninfer::wait_for_stream(win_copies)); }
+            return;
+        }
         settling.store(true, std::memory_order_release);
         while (handshake->pending(finished.load(std::memory_order_acquire))) {
             std::this_thread::yield();
         }
         settling.store(false, std::memory_order_release);
-        for (auto stream : {copies, rounds, ahead_copies}) {
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
+        for (auto stream : {copies, rounds, ahead_copies, win_copies}) {
+            if (stream) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
         }
         // The service idles until the next request, and a replayed one must ask the driver for
         // nothing: the rounds' copies have landed, so their events are spare.
@@ -3137,8 +3154,8 @@ struct ExpertDelivery::Impl {
             (void)request;
             std::this_thread::yield();
         }
-        for (auto stream : {copies, rounds, ahead_copies}) {
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
+        for (auto stream : {copies, rounds, ahead_copies, win_copies}) {
+            if (stream) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
         }
     }
 

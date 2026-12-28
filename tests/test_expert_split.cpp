@@ -87,7 +87,7 @@ void probe_never_overrides_the_byte_ceiling() {
     const auto uses = uniform_pairs(139, 147);
     for (int call = 0; call < 27; ++call) {
         const std::size_t expect = call % 9 == 8 ? 1 : 0;
-        const std::size_t got    = split.cpu_count_prompt(uses, 2.12, 2048, 2560);
+        const std::size_t got    = split.cpu_count_prompt(uses, 2.12, 2048, 2560, 2560 * 4);
         check(got == expect, "probe period: call " + std::to_string(call) + " took " +
                                  std::to_string(got) + ", expected " + std::to_string(expect));
     }
@@ -101,13 +101,13 @@ void byte_ceiling_disables_the_share() {
     ExpertSplit split;
     const auto uses = uniform_pairs(139, 1178);
     for (int call = 0; call < 30; ++call) {
-        const std::size_t got = split.cpu_count_prompt(uses, 2.12, 16384, 2560);
+        const std::size_t got = split.cpu_count_prompt(uses, 2.12, 16384, 2560, 2560 * 4);
         check(got == 0, "T* ceiling: call " + std::to_string(call) + " took " +
                             std::to_string(got) + ", expected 0");
     }
     ExpertSplit q5;
     for (int call = 0; call < 12; ++call) {
-        const std::size_t got = q5.cpu_count_prompt(uniform_pairs(202, 811), 4.0, 16384, 2560);
+        const std::size_t got = q5.cpu_count_prompt(uniform_pairs(202, 811), 4.0, 16384, 2560, 2560 * 4);
         check(got == 0, "Q5-class T* ceiling: call " + std::to_string(call));
     }
 }
@@ -120,33 +120,45 @@ void makespan_balance_picks() {
     const auto uses = uniform_pairs(128, 40);
     for (int repeat = 0; repeat < 3; ++repeat) {
         ExpertSplit split;
-        check(split.cpu_count_prompt(uses, 1.0, 512, 2560) == 5,
+        check(split.cpu_count_prompt(uses, 1.0, 512, 2560, 2560 * 4) == 5,
               "balance picks the hand-worked split (repeat " + std::to_string(repeat) + ")");
     }
     // The same split, called again: its state (no probe pending) leaves the pick unchanged.
     ExpertSplit split;
-    check(split.cpu_count_prompt(uses, 1.0, 512, 2560) == 5 &&
-              split.cpu_count_prompt(uses, 1.0, 512, 2560) == 5,
+    check(split.cpu_count_prompt(uses, 1.0, 512, 2560, 2560 * 4) == 5 &&
+              split.cpu_count_prompt(uses, 1.0, 512, 2560, 2560 * 4) == 5,
           "a repeated call keeps the pick");
     // Fewest pairs first: with one expert holding almost every pair, the skewed call still
     // matches the rule worked over the same order.
     std::vector<int> skewed(64, 1);
     skewed[0] = 512 * 10 - 63; // most first: the GPU's, never the CPU's
     ExpertSplit fresh;
-    check(fresh.cpu_count_prompt(skewed, 1.0, 512, 2560) == oracle(skewed, 1.0, 512, 2560),
+    check(fresh.cpu_count_prompt(skewed, 1.0, 512, 2560, 2560 * 4) == oracle(skewed, 1.0, 512, 2560),
           "a skewed call follows the rule");
 }
 
 // The rules' edges: gpu_least holds experts on the GPU whatever the times; nothing to divide;
 // the oracle agrees with the implementation across a grid of geometries on a fresh split.
+void product_row_bytes_drive_the_byte_ceiling() {
+    const auto uses = uniform_pairs(16, 4);
+    // At 0.05 MB per expert, one expert saves 0.05 MB. The input plane is 0.00512 MB and one
+    // expert's four FP32 rows add 0.04096 MB, so that split passes. Four fixed-point rows add
+    // 0.08192 MB instead, and every larger suffix has the same unfavorable per-expert slope.
+    ExpertSplit fp32, fixed;
+    check(fp32.cpu_count_prompt(uses, 0.05, 1, 2560, 2560 * 4) == 1,
+          "FP32 product rows use their actual byte width");
+    check(fixed.cpu_count_prompt(uses, 0.05, 1, 2560, 2560 * 8) == 0,
+          "fixed-point product rows use eight bytes per value");
+}
+
 void edges_and_oracle_grid() {
     ExpertSplit split;
     const auto uses = uniform_pairs(128, 40);
-    check(split.cpu_count_prompt(uses, 1.0, 512, 2560, 126) == 0,
+    check(split.cpu_count_prompt(uses, 1.0, 512, 2560, 2560 * 4, 126) == 0,
           "gpu_least past the byte ceiling's reach leaves none");
-    check(split.cpu_count_prompt(uses, 1.0, 512, 2560, 128) == 0, "nothing to divide");
-    check(split.cpu_count_prompt({}, 1.0, 512, 2560) == 0, "an empty call");
-    check(split.cpu_count_prompt(uses, 1.0, 512, 2560, 200) == 0, "gpu_least past the call");
+    check(split.cpu_count_prompt(uses, 1.0, 512, 2560, 2560 * 4, 128) == 0, "nothing to divide");
+    check(split.cpu_count_prompt({}, 1.0, 512, 2560, 2560 * 4) == 0, "an empty call");
+    check(split.cpu_count_prompt(uses, 1.0, 512, 2560, 2560 * 4, 200) == 0, "gpu_least past the call");
 
     std::mt19937 rng(20261217);
     for (int trial = 0; trial < 200; ++trial) {
@@ -158,7 +170,7 @@ void edges_and_oracle_grid() {
         for (std::size_t i = 0; i < n; ++i) { pairs[i] = 1 + int(rng() % 200); }
         std::sort(pairs.begin(), pairs.end(), std::greater<int>()); // most first, as stage_wide
         ExpertSplit fresh;
-        const std::size_t got    = fresh.cpu_count_prompt(pairs, megabytes, tokens, hidden);
+        const std::size_t got    = fresh.cpu_count_prompt(pairs, megabytes, tokens, hidden, hidden * 4);
         const std::size_t expect = oracle(pairs, megabytes, tokens, hidden);
         check(got == expect, "oracle grid trial " + std::to_string(trial) + ": " +
                                  std::to_string(got) + " vs " + std::to_string(expect));
@@ -209,7 +221,7 @@ void prompt_window_d2h_accounting() {
     threw = false;
     try {
         ExpertSplit short_table;
-        (void)short_table.cpu_count_prompt(uniform_pairs(4, 1), 1.0, 512, 2560, 0,
+        (void)short_table.cpu_count_prompt(uniform_pairs(4, 1), 1.0, 512, 2560, 2560 * 4, 0,
                                            std::vector<double>{0.0, 0.0, 0.0});
     } catch (const std::invalid_argument&) { threw = true; }
     check(threw, "a D2H suffix table of the wrong length is refused");
@@ -222,12 +234,12 @@ void prompt_window_d2h_accounting() {
     const auto d2h  = std::vector<double>{window_mb, window_mb, window_mb, 0.0};
     ExpertSplit split;
     const std::size_t with_windows =
-        split.cpu_count_prompt(uses, 1.0, 512, 2560, 0, d2h);
+        split.cpu_count_prompt(uses, 1.0, 512, 2560, 2560 * 4, 0, d2h);
     check(with_windows == 1, "busy-window traffic lets a one-expert split pay");
     check(with_windows == oracle(uses, 1.0, 512, 2560, d2h),
           "busy-window traffic matches the oracle");
     ExpertSplit whole_plane;
-    check(whole_plane.cpu_count_prompt(uses, 1.0, 512, 2560) == 0,
+    check(whole_plane.cpu_count_prompt(uses, 1.0, 512, 2560, 2560 * 4) == 0,
           "the whole input plane's traffic rejects the same split");
 
     // The oracle agrees with the implementation over synthetic suffix tables: each expert's
@@ -259,7 +271,7 @@ void prompt_window_d2h_accounting() {
         check(table[n] == 0.0, "the empty suffix copies nothing");
         ExpertSplit fresh;
         const std::size_t got =
-            fresh.cpu_count_prompt(pairs, 1.0, tokens, hidden, 0, table);
+            fresh.cpu_count_prompt(pairs, 1.0, tokens, hidden, hidden * 4, 0, table);
         const std::size_t want = oracle(pairs, 1.0, tokens, hidden, table);
         check(got == want, "suffix-table oracle trial " + std::to_string(trial));
         check(got <= n, "the suffix-table share never exceeds the call");
@@ -321,7 +333,7 @@ void clean_cpu_samples_keep_the_share() {
         ExpertSplit split;
         std::size_t share = 0;
         for (int call = 0; call < 80; ++call) {
-            share = split.cpu_count_prompt(pairs, 3.8, 4096, 2560);
+            share = split.cpu_count_prompt(pairs, 3.8, 4096, 2560, 2560 * 4);
             // The call's CPU work of the chosen split (most paired first, CPU takes the tail).
             double work = 0;
             for (std::size_t i = pairs.size() - share; i < pairs.size(); ++i) {
@@ -401,6 +413,7 @@ int main() {
         probe_never_overrides_the_byte_ceiling();
         byte_ceiling_disables_the_share();
         makespan_balance_picks();
+        product_row_bytes_drive_the_byte_ceiling();
         edges_and_oracle_grid();
         prompt_window_d2h_accounting();
         prefill_window_bounds();

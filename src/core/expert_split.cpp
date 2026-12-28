@@ -69,7 +69,8 @@ std::size_t ExpertSplit::cpu_count(std::span<const int> pairs, double megabytes,
 }
 
 std::size_t ExpertSplit::cpu_count_prompt(std::span<const int> pairs, double megabytes,
-                                          std::uint32_t tokens, int hidden,
+                                          std::uint32_t tokens, int input_width,
+                                          std::uint32_t product_row_bytes,
                                           std::size_t gpu_least,
                                           std::span<const double> d2h_megabytes) {
     constexpr std::uint32_t kProbe = 8;
@@ -88,7 +89,7 @@ std::size_t ExpertSplit::cpu_count_prompt(std::span<const int> pairs, double meg
     // The call's D2H activations (the busy windows' planes, or the whole input plane without a
     // suffix table) and the CPU's products' H2D at full share, megabytes: the product traffic
     // scales with the candidate's pairs.
-    const double full_d2h = double(tokens) * double(hidden) * 2 / 1e6;
+    const double full_d2h = double(tokens) * double(input_width) * 2 / 1e6;
     std::size_t gpu       = n;
     double soonest        = copy_.at(double(n) * megabytes);
     // Whether any split passed the byte ceiling: the eight-call probe refits a stale CPU line but
@@ -97,7 +98,7 @@ std::size_t ExpertSplit::cpu_count_prompt(std::span<const int> pairs, double meg
     for (std::size_t g = n; g-- > gpu_least;) {
         const std::size_t cpu  = n - g;
         const double d2h       = d2h_megabytes.empty() ? full_d2h : d2h_megabytes[g];
-        const double traffic   = d2h + double(call_pairs[g]) * double(hidden) * 4 / 1e6;
+        const double traffic   = d2h + double(call_pairs[g]) * double(product_row_bytes) / 1e6;
         // The byte ceiling: the CPU's experts must save at least the traffic they add.
         if (double(cpu) * megabytes * 1e6 < traffic * 1e6) { continue; }
         any_paid = true;
