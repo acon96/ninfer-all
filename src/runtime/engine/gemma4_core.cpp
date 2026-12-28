@@ -135,6 +135,10 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
             "--adaptive-mtp requires --spec mtp, dflash, dspark or dspine");
     }
     const auto& hybrid = options.hybrid_experts;
+    if (options.tensor_parallel && (hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument(
+            "Gemma 4 prompt CPU sharing does not support --tensor-parallel");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument("Gemma 4 has no mapped misses, tail skip, prefill buffers or "
@@ -143,10 +147,12 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads != 0 ||
-         (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty())) {
-        throw std::invalid_argument("expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk), except "
-                                    "a profile for --expert-placement hot");
+         (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty() ||
+         hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument("expert DMA shares, CPU threads, prompt shares and routing "
+                                    "profiles require host or disk experts "
+                                    "(--expert-residency host|disk), except a profile for "
+                                    "--expert-placement hot");
     }
     if (hot && !options.tensor_parallel) {
         throw std::invalid_argument("--expert-placement needs --tensor-parallel");
@@ -253,6 +259,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_cpu_threads = hybrid.cpu_threads;
+    executor.prompt_cpu = {hybrid.prefill_cpu_share,
+        hybrid.prefill_cpu_balance, options.diagnostic_observer};
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
     executor.sampled_drafts     = options.gumbel_sampling;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
@@ -515,7 +523,8 @@ double Gemma4Instance::forward_units(std::uint32_t slot,
                                      const models::qwen3_5::PreparedPromptData& prompt,
                                      std::uint32_t begin, std::span<const TokenId> chunk,
                                      std::uint32_t logit_rows, std::uint32_t state_at,
-                                     const models::qwen3_5::VisionEmbeddings& kept) {
+                                     const models::qwen3_5::VisionEmbeddings& kept,
+                                     std::uint32_t prompt_tokens) {
     const std::size_t end = begin + chunk.size();
     double encoding       = 0.0;
     std::vector<models::gemma4::ChunkMedia> media;
@@ -586,7 +595,7 @@ double Gemma4Instance::forward_units(std::uint32_t slot,
         }
         flush();
     }
-    executor->forward(slot, chunk, logit_rows, media, state_at, kept.cache);
+    executor->forward(slot, chunk, logit_rows, media, state_at, kept.cache, prompt_tokens);
     if (std::any_of(media.begin(), media.end(),
                     [](const auto& item) { return item.embeddings.empty(); })) {
         encoding += executor->last_media_seconds();

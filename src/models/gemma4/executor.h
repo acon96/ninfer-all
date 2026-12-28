@@ -21,6 +21,8 @@
 // leaves the output exact.
 
 #include "core/device.h"
+
+#include <ninfer/engine_options.h>
 #include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
@@ -98,6 +100,8 @@ struct ExecutorOptions {
     // bus times. CPU threads: 0 for one per physical core.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads = 0;
+    // --expert-prefill-cpu-share (core/expert_delivery.h).
+    PromptCpuOptions prompt_cpu;
     // Host or disk experts: the route bias toward the experts the device holds of decode and
     // verification calls, with `prompts` also of prompt chunks (HybridExpertOptions::route_bias).
     float expert_route_bias        = 0.0F;
@@ -241,9 +245,12 @@ public:
     // blocks; a unit must lie whole in one chunk. A call of more than prefill_chunk tokens (a span)
     // carries no media, its logit rows lie in its last chunk, and each of its chunks computes the
     // bits it would alone.
+    // `prompt_tokens` is the uncached prompt's total size before slicing (0: this call alone).
+    // It keeps a long prompt's short tail out of prompt CPU sharing.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {},
-                 std::uint32_t state_at = 0, runtime::VisionEmbeddingCache* media_cache = nullptr);
+                 std::uint32_t state_at = 0, runtime::VisionEmbeddingCache* media_cache = nullptr,
+                 std::uint32_t prompt_tokens = 0);
     // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
     // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
     // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
@@ -264,7 +271,8 @@ public:
     // several sequences. Leaves one logit column per piece that wants it, in piece order; after
     // a piece without logits the assistant drafts after the sequence's next chunk, as after
     // forward() without logit rows.
-    void forward_pieces(std::span<const PromptPiece> pieces);
+    // `prompt_tokens` sums the participating prompts' uncached extents before slicing.
+    void forward_pieces(std::span<const PromptPiece> pieces, std::uint32_t prompt_tokens = 0);
     // Whether prompt chunks may carry media.
     [[nodiscard]] bool vision() const noexcept;
     // The device time the last forward() spent on its media (encoding and placing its soft

@@ -5,6 +5,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/expert_split.h"
 #include "core/stage_link.h"
 #include "core/growable_region.h"
 #include "core/image_blocks.h"
@@ -57,6 +58,19 @@ namespace {
 using kernels::B;
 using Tokens  = std::span<const std::int32_t>;
 using Indices = std::span<const std::uint32_t>;
+
+// Prompt entry points are nested in scoring and branch forwarding. Preserve the previous state and
+// restore it on every exit, including an invalid length or a CUDA error.
+class PromptingGuard {
+public:
+    explicit PromptingGuard(bool& flag)
+        : flag_(flag), previous_(std::exchange(flag, true)) {}
+    ~PromptingGuard() { flag_ = previous_; }
+
+private:
+    bool& flag_;
+    bool previous_;
+};
 
 void check_blas(cublasStatus_t status) {
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -324,6 +338,11 @@ struct Core : Products {
         int* lent_local       = nullptr;
         B* lent_intermediate  = nullptr;
         void* lent_workspace  = nullptr;
+        // Pending delivery call initiated in send_experts() and completed in finish_peers(), so
+        // every rank's delivery->begin() is enqueued before any eager host wait_prepared() runs.
+        ExpertDelivery::Call pending_call{};
+        std::byte* pending_input = nullptr;
+        std::size_t pending_slot = 0;
 
         [[nodiscard]] int* ids() const { return lent ? lent_local : static_cast<int*>(local.p); }
         [[nodiscard]] B* products() const {
@@ -369,6 +388,7 @@ struct Core : Products {
     std::unique_ptr<models::WeightReadAhead> ahead;
     bool reads_ahead = false; // the call that runs
     bool prompting   = false; // the call that runs is a prompt's (forward(), forward_pieces())
+    std::uint32_t prefill_tokens = 0; // uncached prompt extent, before the engine slices it
 
     // The side stream of fork_experts().
     struct Side {
@@ -999,18 +1019,29 @@ struct Core : Products {
                 pools > 1 ? shared_pool_threads(pools, options.expert_cpu_threads)
                           : std::vector<std::uint32_t>{options.expert_cpu_threads};
             const bool has_cpu_pool = pools == 1 || threads[rank] != 0;
-            if (dma_share < 1 && has_cpu_pool) {
+            const bool prompt_share_on =
+                options.prompt_cpu.share || options.prompt_cpu.balance;
+            if ((dma_share < 1 || prompt_share_on) && has_cpu_pool) {
                 const int most = std::max(kSharedTokens, narrow_tokens());
                 cpu_experts    = std::make_unique<CpuExperts>(latent, width, routes, model.tiled,
                                                               bank_formats(), cpu_stq(0));
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
+                // A prompt call's compacted products: the share's rows of a whole chunk, capped.
                 transport.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
                 transport.cpu.share         = 1.0 - double(dma_share);
                 transport.cpu.balance       = !options.expert_dma_share;
                 transport.cpu.threads       = threads[rank];
                 transport.cpu.first_core =
                     std::accumulate(threads.begin(), threads.begin() + std::ptrdiff_t(rank), 0U);
+                if (prompt_share_on) {
+                    set_prompt_window(
+                        transport.cpu, options.prompt_cpu, latent, routes,
+                        std::uint32_t(latent * 2), {std::uint32_t(latent * 2)},
+                        std::uint32_t(most),
+                        std::min<std::size_t>(std::size_t(options.prefill_chunk) * routes * latent * 2,
+                                              128ULL << 20));
+                }
             }
             delivery = std::make_unique<ExpertDelivery>(device.rank(rank), m.files,
                                                         std::move(sources), transport);
@@ -1018,16 +1049,27 @@ struct Core : Products {
                 RankBinding bind(device, r);
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
-                if (dma_share < 1 && threads[r] != 0) {
+                if ((dma_share < 1 || prompt_share_on) && threads[r] != 0) {
                     const int most = std::max(kSharedTokens, narrow_tokens());
                     peers[r].cpu = std::make_unique<CpuExperts>(latent, width, routes, model.tiled,
                                                                 bank_formats(), cpu_stq(r));
                     peer.cpu.products      = peers[r].cpu.get();
                     peer.cpu.input_bytes   = CpuExperts::input_bytes(latent, most);
-                    peer.cpu.product_bytes = CpuExperts::product_bytes(latent, most, routes);
+                    peer.cpu.product_bytes = std::max(
+                        CpuExperts::product_bytes(latent, most, routes),
+                        std::min<std::size_t>(std::size_t(options.prefill_chunk) * routes * latent * 2,
+                                              128ULL << 20));
                     peer.cpu.share         = 1.0 - double(dma_share);
                     peer.cpu.balance       = !options.expert_dma_share;
                     peer.cpu.threads       = threads[r];
+                    if (prompt_share_on) {
+                        set_prompt_window(
+                            peer.cpu, options.prompt_cpu, latent, routes,
+                            std::uint32_t(latent * 2), {std::uint32_t(latent * 2)},
+                            std::uint32_t(most),
+                            std::min<std::size_t>(std::size_t(options.prefill_chunk) * routes * latent * 2,
+                                                  128ULL << 20));
+                    }
                     // Each pool on cores of its own, the first device's first.
                     peer.cpu.first_core =
                         std::accumulate(threads.begin(), threads.begin() + std::ptrdiff_t(r), 0U);
@@ -2282,6 +2324,15 @@ struct Core : Products {
     // short prompt or the verifications of several requests then bring only the experts they route
     // to, less the CPU's share, instead of whole blocks.
     bool staged(int n) const { return narrow(n) || (n <= kSharedTokens && shares_misses()); }
+    // The prompt share applies only to a single-chunk prompt call wider than the family's
+    // whole-call limit. Shorter calls keep the ordinary decode/verification sharing decision, and
+    // multi-chunk prompts keep every expert on the GPU so a layer's whole bank stays warm across
+    // chunks.
+    bool prompt_window_share_on(int n) const {
+        const int over_tokens = std::max(kSharedTokens, narrow_tokens());
+        return prompting && prefill_tokens <= options.prefill_chunk && n > over_tokens &&
+               (options.prompt_cpu.share || options.prompt_cpu.balance);
+    }
 
     int narrow_tokens() const { return (kernels::grouped_pairs - 1) / routes; }
 
@@ -2328,7 +2379,7 @@ struct Core : Products {
         if (delivery) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(latent, n)};
             call = delivery->begin(l.bank, held, n * routes, stream,
-                                   cpu_experts && staged(n)
+                                   cpu_experts && (staged(n) || prompt_window_share_on(n))
                                        ? std::span(&input, 1)
                                        : std::span<const ExpertDelivery::Input>());
         }
@@ -2396,13 +2447,20 @@ struct Core : Products {
             stage(c.missing_ids);
         } else {
             from.await(on);
-            products_of(l, r, table, count, ids, x, intermediate, products, workspace, n, on);
+            // A CPU-share call's stage runs the call's ids with the CPU's pairs left out
+            // (Call::run_ids), so their experts cross no bus twice; the products of the CPU's
+            // pairs land through the delivery's scatter (a prompt window's compacted rows) or
+            // pair-indexed (a whole-call share).
+            products_of(l, r, table, count, c.run_ids ? c.run_ids : ids, x, intermediate, products,
+                        workspace, n, on);
         }
     }
 
     // Rank 0's half of a call's exchange (routed_experts() collects it): the call's latent rows
-    // and routes go to every other device, which computes the rows of its experts' pairs on its
-    // own stream and replies with them.
+    // and routes go to every other device. For peers with a delivery, only delivery->begin() is
+    // enqueued here; finish_peers() awaits them after rank 0's delivery->begin() (and the mixer /
+    // shared MLP) have been enqueued, so all ranks' deliveries and CPU pools run concurrently
+    // instead of blocking the host thread inside wait_prepared() on peer 1 before rank 0 begins.
     void send_experts(const Layer& l, const B* down, const int* ids, int n) {
         const std::size_t pairs = std::size_t(n) * routes, rows = n * latent * sizeof(B);
         auto* in                = static_cast<std::byte*>(pack.p);
@@ -2430,21 +2488,45 @@ struct Core : Products {
                 exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
                 continue;
             }
-            // A narrow call's input reaches the CPU's share of its misses, whose rows join the
-            // part before the reply (the other devices' pairs' rows there are not read).
+            // A narrow or prompt-width call's input reaches the CPU's share of its misses, whose
+            // rows join the part before the reply (the other devices' pairs' rows there are not
+            // read).
             const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
-            const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream,
-                                                peer.cpu && staged(n)
-                                                    ? std::span(&in, 1)
-                                                    : std::span<const ExpertDelivery::Input>());
+            peer.pending_call = peer.delivery->begin(
+                l.bank, mine, std::uint32_t(pairs), peer.stream,
+                peer.cpu && (staged(n) || prompt_window_share_on(n))
+                    ? std::span(&in, 1)
+                    : std::span<const ExpertDelivery::Input>());
+            peer.pending_input = input;
+            peer.pending_slot  = slot;
+        }
+    }
+
+    // Completes the peer deliveries begun by send_experts(), after rank 0's own delivery->begin()
+    // has been published so all ranks' host services and CPU pools execute concurrently.
+    void finish_peers(const Layer& l, int n) {
+        const std::size_t pairs = std::size_t(n) * routes;
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            Peer& peer = peers[r];
+            if (!peer.delivery) { continue; }
+            RankBinding bind(device, r);
+            auto* mine               = peer.ids();
+            const auto [first, last] = ranges[r];
+            const auto& c            = peer.pending_call;
             held_products(l, r, *peer.delivery, c, int(last - first), mine,
-                          reinterpret_cast<const B*>(input), peer.products(),
+                          reinterpret_cast<const B*>(peer.pending_input), peer.products(),
                           static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
             if (c.cpu) {
-                kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
-                                      c.missing_ids, c.cpu, n, routes, peer.stream);
+                if (c.scatter) {
+                    kernels::scatter_rows<G>(c.products, static_cast<B*>(exchange->part(r)),
+                                             c.scatter, c.scatter_rows, n * routes, peer.stream);
+                } else {
+                    kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)),
+                                          c.cached_ids, c.missing_ids, c.cpu, n, routes,
+                                          peer.stream);
+                }
             }
-            exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+            exchange->reply(r, pairs * latent * sizeof(B), peer.pending_slot, peer.stream);
         }
     }
 
@@ -2597,10 +2679,16 @@ struct Core : Products {
                               products, routing.p, n, stream);
             }
             if (call.cpu && delivery) {
-                kernels::take_rows<G>(call.products, products, call.cached_ids, call.missing_ids,
-                                      call.cpu, n, routes, stream);
+                if (call.scatter) {
+                    kernels::scatter_rows<G>(call.products, products, call.scatter,
+                                             call.scatter_rows, n * routes, stream);
+                } else {
+                    kernels::take_rows<G>(call.products, products, call.cached_ids,
+                                          call.missing_ids, call.cpu, n, routes, stream);
+                }
             }
             if (!ranges.empty()) {
+                finish_peers(l, n);
                 const auto parts = exchange->collect(stream);
                 for (std::size_t r = 1; r < peers.size(); ++r) {
                     kernels::gather_rows<G>(static_cast<const B*>(parts[r - 1]), products, ids,
@@ -3080,6 +3168,7 @@ struct Core : Products {
         if (!next) { throw std::logic_error("Mistral 5 pipeline called without a second rank"); }
         // The child selects its own dense and expert kernels from the same prompt mode.
         ScopedPipelinePrompt child_prompt(next->prompting, prompting);
+        next->prefill_tokens = prefill_tokens;
         auto call = make_pipeline_call(parts);
         RankBinding bind(device, rank);
         const bool image        = run(parts, n, limit, 0, 0, nullptr, true, false, true);
@@ -3135,6 +3224,7 @@ struct Core : Products {
         });
         // Capture the child's route with the same rank-local prompt state as eager execution.
         ScopedPipelinePrompt child_prompt(next->prompting, prompting);
+        next->prefill_tokens = prefill_tokens;
         out.middle = record(*next, [&] {
             forward_link->recv_payload(next->stage_input.p, bytes, 0, next->stream);
             next->run(Parts(call.child), n, limit, 0, 0, static_cast<float*>(next->stage_input.p),
@@ -3291,6 +3381,7 @@ struct Core : Products {
         auto& seq   = sequences.at(slot);
         auto& child = next->sequences.at(slot);
         ScopedPipelinePrompt child_prompt(next->prompting, prompting);
+        next->prefill_tokens = prefill_tokens;
         const std::uint32_t chunk = options.prefill_chunk, from = seq.position;
         const std::uint32_t total  = std::uint32_t(input.size());
         const std::uint32_t chunks = (total + chunk - 1) / chunk;
@@ -4369,8 +4460,10 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
     return (*impl_)([&](auto& p) { return p.sequences.at(slot).lora; });
 }
 
-void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
+void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t,
+                       std::uint32_t prompt_tokens) {
     (*impl_)([&](auto& p) {
+        p.prefill_tokens = std::max(prompt_tokens, static_cast<std::uint32_t>(input.size()));
         ScopedPipelinePrompt prompt_scope(p.prompting, true);
         p.prompt(slot, input, rows);
     });
@@ -4379,17 +4472,19 @@ void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
     score_chunks(input, std::min(kMaxLogitRows, options().prefill_chunk), {&take, first},
                  [&](Tokens part, std::uint32_t rows) {
-                     forward(slot, part, rows);
+                     forward(slot, part, rows, 0, static_cast<std::uint32_t>(input.size()));
                      return rows ? logits(rows) : Tensor{};
                  });
 }
 
 void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices lengths) {
     (*impl_)([&](auto& p) {
+        p.prefill_tokens = static_cast<std::uint32_t>(input.size());
         const auto at = p.sequences.at(slot).position;
         p.branch_save(slot);
         const auto sealed = p.sequences.at(slot).sealed;
         std::uint32_t row = 0;
+        PromptingGuard prompting(p.prompting);
         for (auto n : lengths) {
             p.prompt(slot, input.first(n), 1, row++);
             p.branch_restore(slot, at, sealed);
@@ -4399,13 +4494,18 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
 }
 
 void Executor::forward_prompt_branches(std::uint32_t slot, Tokens prompt, Tokens input,
-                                       Indices lengths) {
-    forward(slot, prompt, 0);
+                                       Indices lengths,
+                                       std::uint32_t prompt_tokens) {
+    forward(slot, prompt, 0, 0, prompt_tokens);
     forward_branches(slot, input, lengths);
 }
 
-void Executor::forward_pieces(std::span<const Piece> pieces) {
+void Executor::forward_pieces(std::span<const Piece> pieces, std::uint32_t prompt_tokens) {
     (*impl_)([&](auto& p) {
+        const auto call_tokens = std::accumulate(
+            pieces.begin(), pieces.end(), std::size_t{0},
+            [](std::size_t n, const Piece& piece) { return n + piece.tokens.size(); });
+        p.prefill_tokens = std::max(prompt_tokens, static_cast<std::uint32_t>(call_tokens));
         std::uint32_t row = 0;
         ScopedPipelinePrompt prompt_scope(p.prompting, true);
         for (const auto& piece : pieces) {

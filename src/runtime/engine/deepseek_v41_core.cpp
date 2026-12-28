@@ -172,6 +172,16 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                                     "(--kv-dtype bf16, the default, only)");
     }
     const auto& hybrid = options.hybrid_experts;
+    const bool prompt_share = hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance;
+    if (options.tensor_parallel && prompt_share) {
+        throw std::invalid_argument(
+            "DeepSeek-V4.1 prompt CPU sharing does not support --tensor-parallel");
+    }
+    if (prompt_share && options.expert_residency == ExpertResidency::Disk &&
+        (!hybrid.dma_share || *hybrid.dma_share >= 1.0F)) {
+        throw std::invalid_argument(
+            "DeepSeek-V4.1 disk prompt CPU sharing requires a fixed --expert-dma-share below 1");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument("DeepSeek-V4.1 has no mapped misses, tail skip, prefill buffers "
@@ -179,9 +189,11 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     }
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads != 0 || !hybrid.routing_profile.empty() ||
-         !hybrid.record_profile.empty())) {
-        throw std::invalid_argument("expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk)");
+         !hybrid.record_profile.empty() || hybrid.prefill_cpu_share ||
+         hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument("expert DMA shares, CPU threads, prompt shares and routing "
+                                    "profiles require host or disk experts "
+                                    "(--expert-residency host|disk)");
     }
     check_expert_route_bias(options);
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
@@ -364,6 +376,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.expert_dma_share   = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads = hybrid.cpu_threads;
+    executor.prompt_cpu = {hybrid.prefill_cpu_share,
+        hybrid.prefill_cpu_balance, options.diagnostic_observer};
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.record_expert_profile     = !hybrid.record_profile.empty();

@@ -58,6 +58,56 @@ int main() {
     };
     int failures = test::prompt_span_check(*make({}), history, options.prefill_chunk);
     if (load.experts == ExpertResidency::Host) { failures += test::short_prompt_check(make); }
+    {
+        options.expert_cache_bytes = 16ULL << 20;
+        const std::uint32_t total = 3 * options.prefill_chunk + 100;
+        const auto tokens = test::wide_tokens(total, 731);
+        const auto run = [&](bool share) {
+            options.prompt_cpu.share = share ? 1.0F : 0.0F;
+            auto executor = make(1.0F);
+            executor->reset(0);
+            const auto before = executor->expert_stats();
+            for (std::uint32_t at = 0; at < total; at += options.prefill_chunk) {
+                const auto n = std::min(options.prefill_chunk, total - at);
+                executor->forward(0, std::span<const std::int32_t>(tokens).subspan(at, n),
+                                  at + n == total ? 1 : 0, 0, total);
+            }
+            auto logits = test::shared_logits(*executor, 1)[0];
+            const auto stats = executor->expert_stats() - before;
+            if (stats.prompt_d2h_bytes != 0 || stats.prompt_h2d_bytes != 0) {
+                std::cerr << "FAIL a long prompt offloaded an internal chunk or its short tail\n";
+                ++failures;
+            }
+            if (share) {
+                executor->reset(0);
+                const auto short_before = executor->expert_stats();
+                executor->forward(0, std::span<const std::int32_t>(tokens).first(100), 1, 0, 100);
+                (void)test::shared_logits(*executor, 1);
+                if (executor->expert_stats().prompt_h2d_bytes == short_before.prompt_h2d_bytes) {
+                    std::cerr << "FAIL a subsequent short prompt lost CPU sharing\n";
+                    ++failures;
+                }
+                const auto packed_before = executor->expert_stats();
+                executor->reset(0);
+                const models::flint::PromptPiece piece{
+                    .sequence = 0,
+                    .tokens = std::span<const std::int32_t>(tokens).last(100),
+                    .logits = true};
+                executor->forward_pieces(std::span(&piece, 1), total);
+                (void)test::shared_logits(*executor, 1);
+                if (executor->expert_stats().prompt_h2d_bytes != packed_before.prompt_h2d_bytes) {
+                    std::cerr << "FAIL a packed long-prompt tail used CPU sharing\n";
+                    ++failures;
+                }
+            }
+            return logits;
+        };
+        const auto baseline = run(false);
+        if (baseline != run(true)) {
+            std::cerr << "FAIL disabling long-prompt CPU sharing changed GPU logits\n";
+            ++failures;
+        }
+    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Flint prompt spans\n";
     return failures == 0 ? 0 : 1;
 }

@@ -1,12 +1,14 @@
 #pragma once
 
-// The routed experts of a decode or verification call computed on CPU threads from the stored
-// GGUF_MXFP4 blocks of host or disk experts: ExpertDelivery's CPU share of a call's misses. For
-// each of its pairs the CPU gives the row of products the GPU's narrow_kernel gives, bit for bit
-// (cpu_rows.h, activation.h), so no split of a call's misses changes a result. A bank of other ggml
-// blocks (Layer::gguf) takes the shared GGUF rows instead, over inputs quantized to q8_1, which are
-// the vector kernels' of kernels::gguf_experts bit for bit; one of STQ rows (Layer::stq) the shared
-// STQ rows, over inputs rotated and quantized as kernels::stq_experts does.
+// The routed experts of a decode, verification or prompt-width call computed on CPU threads from
+// the stored GGUF_MXFP4 blocks of host or disk experts: ExpertDelivery's CPU share of a call's
+// misses. For each of its pairs the CPU gives the row of products the GPU's narrow_kernel gives,
+// bit for bit (cpu_rows.h, activation.h), so no split of a call's misses changes a result. A
+// prompt-width call's misses take expert-major tiles (compute_window()): the same products per
+// pair, compacted and scattered by the delivery. A bank of other ggml blocks (Layer::gguf) takes
+// the shared GGUF rows instead, over inputs quantized to q8_1, which are the vector kernels' of
+// kernels::gguf_experts bit for bit; one of STQ rows (Layer::stq) takes the shared STQ rows over
+// inputs rotated and quantized as kernels::stq_experts does (no prompt-window path).
 
 #include "core/expert_delivery.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
@@ -51,8 +53,19 @@ public:
     [[nodiscard]] static std::size_t product_bytes(int latent, int tokens, int routes);
 
     [[nodiscard]] bool supports(std::size_t layer) const override;
+    // A prompt-width call's misses compute in the delivery's expert-major tiles (compute_window()):
+    // MXFP4 banks on the cpu_rows phases, other ggml blocks on the q8_1 rows of compute_blocks
+    // (STQ banks have no window path).
+    [[nodiscard]] bool prompt_windowed() const override { return stq_.empty(); }
 
     Done compute(const Work& work) override;
+    // One window (ExpertCpuProducts::compute_window()): the tokens [token_begin, token_end)'s BF16
+    // latents at work.inputs ([window tokens][latent]), the CPU pairs' products compacted into
+    // work.products in the window's pair order (row i of work.scatter), as the whole-call
+    // compute() gives them per pair. A bank of other blocks takes the q8_1 rows instead
+    // (compute_window_blocks).
+    Done compute_window(const Work& work) override;
+    Done compute_window_blocks(const Work& work);
 
 private:
     // Up to kCpuColumns pairs of one expert, whose rows are decoded once.
@@ -91,6 +104,7 @@ private:
     std::vector<Job> jobs_;
     std::vector<Group> groups_;
     std::vector<float> inputs_, middle_, rows_;
+    std::vector<std::uint8_t> is_cpu_; // a window's pairs' experts the CPU takes
 };
 
 } // namespace ninfer::models::mistral5

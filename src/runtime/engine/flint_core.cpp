@@ -117,6 +117,10 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     }
     const models::flint::KvFormat flint_kv = models::flint::kv_format(options.kv_cache);
     const auto& hybrid = options.hybrid_experts;
+    if (options.tensor_parallel && (hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument(
+            "Flint prompt CPU sharing does not support --tensor-parallel");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument("Flint has no mapped misses, tail skip, prefill buffers or "
@@ -125,10 +129,12 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads != 0 ||
-         (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty())) {
-        throw std::invalid_argument("expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk), except "
-                                    "a profile for --expert-placement hot");
+         (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty() ||
+         hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument("expert DMA shares, CPU threads, prompt shares and routing "
+                                    "profiles require host or disk experts "
+                                    "(--expert-residency host|disk), except a profile for "
+                                    "--expert-placement hot");
     }
     if (hot && !options.tensor_parallel) {
         throw std::invalid_argument("--expert-placement needs --tensor-parallel");
@@ -210,6 +216,8 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.expert_dma_share   = hybrid.dma_share;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads = hybrid.cpu_threads;
+    executor.prompt_cpu = {hybrid.prefill_cpu_share,
+        hybrid.prefill_cpu_balance, options.diagnostic_observer};
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};

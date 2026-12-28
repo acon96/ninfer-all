@@ -515,7 +515,9 @@ the GPU would run on the vector kernel in every placement: in a call of up to ei
 decode step, one request's verification) any missing expert, and in a call of 9 to 64 tokens (a
 round of several requests' verifications, a short prompt chunk) those with at most eight pairs,
 which `ops::moe_experts_gguf` runs on the vector kernel there while the others take the matrix
-kernel. Wider calls (prompt chunks) run every expert on the GPU with the matrix kernel. A call's
+kernel. Wider calls (prompt chunks) run every expert on the GPU with the matrix kernel, unless
+[`--expert-prefill-cpu-share`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--expert-prefill-cpu-share)
+arms the prompt-width share below. A call's
 result therefore does not depend on where its experts reside. A fixed share gives the CPU the
 experts with the fewest pairs. `auto` gives each call the split whose copies and CPU products end
 soonest by two straight lines fitted to earlier calls' copy and CPU times (a sample counts at most
@@ -537,8 +539,8 @@ tokens/s on the 48-token windows and decoded 176.3-181.2 instead of 173.3-177.3 
 `1`, `0.75` and `0.5` 43.4, 51.4 and 65.3. An expert the CPU computed takes no slot and crosses no
 bus; the expert cache's rounds decide whether it enters the cache ([the expert
 cache](#the-expert-cache)). The CPU threads are pinned one to a physical core and spin while
-requests decode, so a call's products start without a wake-up; the thread that drives the GPU is
-left unpinned.
+requests decode or a prompt's CPU tiles compute, so a call's products start without a wake-up;
+the thread that drives the GPU is left unpinned.
 
 The default pool has a thread per physical core, and leaves one usable CPU in eight free where cores
 have no second hardware thread. With disk experts it stays [under one L3 cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#the-cpu-threads-and-the-processors-caches). Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
@@ -666,6 +668,54 @@ for every format but Q8_0. On a Core i5-12600K, 18 formats gained +8.4% (-0.6% t
 AVX2's rows on one thread and +2.6% (-0.1% to +33.6%) on eight (2026-11-27). Q2_K's gained +14.8%
 (+6.5% to +17.3%) and +7.8% (-1.1% to +14.6%) on one and eight threads of a Core i7-13700
 (2026-12-15).
+
+### The prompt-width share
+
+`--expert-prefill-cpu-share auto|0..1` (off by default; Qwen3.8-Flash-Next and Qwen4-35B-A3B with
+GGUF host experts and staged misses, Mistral 5 with host or disk experts, DeepSeek-V4.1, Flint,
+Gemma 4 and Inkling 2 with host or disk experts and no tensor parallelism) gives a single-chunk
+prompt's wide call a share of *every* missing
+expert to the CPU, not only the few-pair ones: a prompt chunk routes enough pairs per expert that
+the matrix kernel's arithmetic no longer matches the CPU's vector products, so under this option the
+prompt's last bits may differ from a share-off run. A fixed share (for example `0.25`) picks the
+same experts every run and stays reproducible; `auto` fits the split to the prompt calls' own copy
+and CPU product times -- the CPU product phases only, leaving out the copies' waits and the GPU
+rounds' host enqueue -- prices the full input plane's copy, and takes no share until its first few
+prompt calls, so it may vary
+near-tie tokens between runs.
+
+The prompt's BF16 input planes cross the bus once on a stream of their own beside the rank's expert
+copy stream. `ExpertSplit::prompt_cpu_tiles` first groups every routed pair by expert, then cuts
+that expert's pairs only at the 16-distinct-token vector-row boundary. A hot expert with 33 tokens
+therefore makes 16-, 16- and 1-token jobs. Each job reads its expert's weights once for its tile;
+overflow continues in the next job. Only the tokens used by the CPU jobs are quantized, and each
+job's activation and row buffers are reused across calls.
+
+The products come back compacted -- one product row per CPU pair, at most 128 MiB per call, the share
+giving way from its most-paired expert first -- with each row's call pair index, so the second stage
+adds them into the same 2^-32 fixed-point sum as its own, in any order. The GPU keeps the matrix
+kernel for the rest. The 16-token boundary is shared by the delivery planner and the GGUF vector
+rows; there is no prompt-window width or runtime vector-width override.
+
+Eligibility uses the uncached prompt's total token count before the engine splits it, not the
+current call's width. A prompt longer than one executor prompt chunk keeps prompt CPU sharing off
+for every call, including its short final tail; reused prefix tokens do not count. A shared prompt
+pass uses the participating prompts' combined uncached sizes.
+
+This is a short-chunk feature. The CPU's experts cross no bus as *weights*, but their activations
+(D2H) and products (H2D) do, and the planner's byte ceiling skips any split whose saved expert
+copies are less than that traffic: around 2,000-3,000 tokens for an IQ3-class file and 9,000-10,000
+for a Q5-class one with a partially warm cache (design section 6's T*, nearly independent of the
+share). Above it the share disables itself however fast the CPU is; long prompts are not the
+feature's case, and their gap closes with span length, chunk width and copy overlap instead. The
+request log's `experts` object carries the traffic beside the copies saved:
+`prompt_d2h_bytes` and `prompt_h2d_bytes` ([request logs](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html)).
+
+Deferred, tracked: the CPU-reduced per-token fixed-point plane (int64, 2^-32) that would beat the
+compacted FP32 rows above a share of about 0.2; sharing the GPU's q8_1 activation codes instead of
+BF16 (halves the D2H again); multi-chunk spans, whose per-span decision needs a routing pre-pass
+(a multi-chunk span's chunks keep today's behaviour); the other host-expert families' enablement;
+and disk residency.
 
 ## Physical expert order in v4
 

@@ -81,6 +81,8 @@ struct ExecutorOptions {
     static constexpr std::uint64_t kAutoExpertCache = ~std::uint64_t{0};
     std::uint64_t expert_cache_bytes                = kAutoExpertCache;
     HybridExpertOptions hybrid_experts;
+    // Receives the engine's diagnostics (the expert misses' prompt-share debug line among them).
+    DiagnosticObserver diagnostic;
     std::int32_t normalization_top = 0; // token-alpha denominator, zero uses the selected count
     // Decode steps (one token), verifications of up to eight tokens (and a context lookup's widest
     // round past fifteen drafts) and draft chains of a single sequence of device- and host-resident
@@ -433,9 +435,12 @@ public:
     // chunks restart at the cut, as two calls split there would run them, and cut.state takes
     // the sequence's state there, as snapshot() after the first of those calls would, while the
     // step runs on in one span.
+    // `prompt_tokens` is the uncached prompt's total size before slicing (0: this call alone).
+    // It keeps a long prompt's short tail out of prompt CPU sharing.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::int32_t> next = {},
-                 PromptCut cut = {}, std::uint32_t state_at = 0);
+                 PromptCut cut = {}, std::uint32_t state_at = 0,
+                 std::uint32_t prompt_tokens = 0);
     // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
     // the logits of the rows from `first_row` on, in order. With prompt spans the tokens run
     // prompt_step() at a time, so that experts kept off the GPU cross the bus once for a step's
@@ -466,8 +471,9 @@ public:
     // in order, where the piece wants them (PromptPiece::logits; as forward() with 0 rows, a piece
     // without them may run its last layer's appends alone). A media prompt's tokens run only as a
     // single piece. `next`, as in forward(), are the known tokens after the last piece.
+    // `prompt_tokens` sums the participating prompts' uncached extents before slicing.
     void forward_pieces(std::span<const PromptPiece> pieces,
-                        std::span<const std::int32_t> next = {});
+                        std::span<const std::int32_t> next = {}, std::uint32_t prompt_tokens = 0);
     // Branches of a sequence in one pass, each from the state `at` (a snapshot of the sequence):
     // branch b runs `lengths[b]` of `tokens` (in branch order, at most prefill_chunk in all) at the
     // positions after `at`, its mixers from `at`'s state, while every layer's experts run over all
@@ -485,7 +491,8 @@ public:
     // them, with the same logits. Needs runs_branches().
     void forward_prompt_branches(std::uint32_t sequence, std::uint32_t prompt, SequenceSnapshot& at,
                                  std::span<const std::int32_t> tokens,
-                                 std::span<const std::uint32_t> lengths);
+                                 std::span<const std::uint32_t> lengths,
+                                 std::uint32_t prompt_tokens = 0);
     [[nodiscard]] bool runs_branches() const noexcept;
     // The most logit rows one pass leaves.
     [[nodiscard]] std::uint32_t max_logit_rows() const noexcept;

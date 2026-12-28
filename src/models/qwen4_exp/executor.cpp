@@ -1884,6 +1884,10 @@ struct Executor::Impl {
     // the cache lacks as a verification does, instead of taking the slot pool back from the cache
     // and copying every routed expert the cache lacks into it.
     std::uint32_t prompt_miss_tokens = 0;
+    // --expert-prefill-cpu-share on: only an uncached prompt that fits one chunk takes the
+    // misses' CPU share. Longer prompts keep the slot pool for every call, including their tail.
+    bool prefill_share = false;
+    std::uint32_t prefill_tokens = 0; // uncached prompt extent, before the engine slices it
     // Each expert layer's routes of the current pass, [layer][K * prefill_chunk] in one block per
     // rank (a stage's layers are consecutive), so one copy brings a rank's text layers home.
     std::vector<DeviceBuffer> route_blocks; // by rank
@@ -2351,6 +2355,13 @@ struct Executor::Impl {
         if (options.hybrid_experts.prefill_buffers != 0 &&
             (residency != ExpertResidency::Host || native_host)) {
             throw std::invalid_argument("--expert-prefill-buffers needs GGUF host experts");
+        }
+        if ((options.hybrid_experts.prefill_cpu_share ||
+             options.hybrid_experts.prefill_cpu_balance) &&
+            (residency != ExpertResidency::Host || native_host ||
+             options.hybrid_experts.mapped_misses)) {
+            throw std::invalid_argument(
+                "--expert-prefill-cpu-share needs GGUF host experts with staged misses");
         }
         const float route_bias = options.hybrid_experts.route_bias;
         if (!(route_bias >= 0 && route_bias <= 1)) {
@@ -6346,11 +6357,20 @@ struct Executor::Impl {
         miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
         miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
         // The GPU copies every missing STQ expert.
-        if (std::any_of(layers.begin(), layers.end(),
-                        [](const LayerPlan& plan) { return plan.moe.stq != nullptr; })) {
+        const bool has_stq = std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
+            return plan.moe.stq != nullptr;
+        });
+        if (has_stq) {
             miss.cpu_balance = false;
             miss.cpu_share   = 0.0;
         }
+        // The prompt share of single-chunk prompts' wide calls (--expert-prefill-cpu-share); the
+        // vector arithmetic may change the prompt's last bits (a fixed share stays reproducible).
+        miss.prefill_cpu_share = !has_stq && options.hybrid_experts.prefill_cpu_share
+                                     ? double(*options.hybrid_experts.prefill_cpu_share)
+                                     : 0.0;
+        miss.prefill_balance   = !has_stq && options.hybrid_experts.prefill_cpu_balance;
+        miss.diagnostic        = options.diagnostic;
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;
         miss.staging_bytes  = staging_bytes();
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;
@@ -6381,8 +6401,13 @@ struct Executor::Impl {
         prompt_miss_tokens = stream                     ? 0
                              : !pooled                  ? options.prefill_chunk
                              : miss.tail_skip_rank != 0 ? 0
-                                                        : kMissTokens;
-        miss.token_capacity = std::max(miss_tokens, prompt_miss_tokens);
+                                                         : kMissTokens;
+        // A prompt share serves a lone chunk's call at its own width (served_by_misses); the call
+        // capacity must reach it even where pooled ranks keep the narrower prompt_miss_tokens.
+        prefill_share = options.hybrid_experts.prefill_cpu_share ||
+                        options.hybrid_experts.prefill_cpu_balance;
+        miss.token_capacity =
+            std::max(miss_tokens, prefill_share ? options.prefill_chunk : prompt_miss_tokens);
         misses              = std::make_unique<ExpertMisses>(
             device, std::move(out),
             stream || expert_files ? model.files() : std::vector<std::filesystem::path>{}, miss,
@@ -8727,9 +8752,10 @@ struct Executor::Impl {
         const auto missing = m.latent_banks(call.missing_banks);
         std::int32_t products = 0;
         if (wide) {
-            products = misses->stage_wide(layer, s, [&](const Tensor& missing_ids) {
-                ops::moe_latent_gguf_add(stage, missing_ids, weights, missing, ws, s);
-            });
+            products = misses->stage_wide(
+                layer, s, prompt_experts(), [&](const Tensor& missing_ids) {
+                    ops::moe_latent_gguf_add(stage, missing_ids, weights, missing, ws, s);
+                });
         } else {
             misses->await(layer, s);
             ops::moe_latent_gguf_add(stage, call.missing_ids, weights, missing, ws, s);
@@ -9052,8 +9078,8 @@ struct Executor::Impl {
                                                 m.rotation_block, m.banks().stq);
                 ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                           m.cached(), ws, s);
-                const std::int32_t computed =
-                    misses->stage_wide(layer, s, [&](const Tensor& missing_ids) {
+                const std::int32_t computed = misses->stage_wide(
+                    layer, s, prompt_experts(), [&](const Tensor& missing_ids) {
                         ops::moe_experts_gguf_add(stage, mixed, missing_ids, weights, nullptr,
                                                   call.missing_banks, ws, s);
                     });
@@ -10466,13 +10492,22 @@ struct Executor::Impl {
         if (served_by_misses(t)) { synchronize_ranks(); }
     }
 
+    // Whether this is a lone, eligible prompt for prompt CPU sharing. Ordinary staged-miss
+    // eligibility is independent of this marker: a wide decode or verification can use the same
+    // misses without taking prompt-window arithmetic.
+    [[nodiscard]] bool prompt_experts() const {
+        return prefill_tokens <= options.prefill_chunk && !verifying &&
+               (prompt_pass || branch_origin != nullptr || span_call != SpanCall::None);
+    }
+
     // Whether the staged misses serve a pass of `t` tokens: a decode step, a verification up to
     // their widest call, the joint one of all sequences included, or a prompt chunk up to
     // prompt_miss_tokens. A wider pass copies its layers' missing experts into the slot pools
     // instead. Either way a call past kVectorTokens takes the matrix kernel, as over device banks.
     [[nodiscard]] bool served_by_misses(std::int32_t t) const {
         return misses && (t <= kVectorTokens || (verifying && std::uint32_t(t) <= miss_tokens) ||
-                          std::uint32_t(t) <= prompt_miss_tokens);
+                          std::uint32_t(t) <= prompt_miss_tokens ||
+                          (prefill_share && prompt_experts()));
     }
 
     // Whether a prompt chunk of `t` tokens takes the staged misses rather than the slot pool.
@@ -15018,7 +15053,8 @@ std::uint32_t Executor::position(std::uint32_t sequence) const {
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const std::int32_t> next,
-                       PromptCut cut, std::uint32_t state_at) {
+                       PromptCut cut, std::uint32_t state_at, std::uint32_t prompt_tokens) {
+    impl_->prefill_tokens = std::max(prompt_tokens, static_cast<std::uint32_t>(tokens.size()));
     impl_->settle_mtp();
     impl_->forward(sequence, tokens, logit_rows, next, cut, state_at);
 }
@@ -15026,6 +15062,7 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
 void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                      std::size_t first_row, const LogitRows& take) {
     impl_->settle_mtp();
+    impl_->prefill_tokens = static_cast<std::uint32_t>(tokens.size());
     impl_->score(sequence, tokens, first_row, take);
 }
 
@@ -15054,7 +15091,11 @@ std::uint32_t Executor::whole_layer_tokens() const noexcept {
 }
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces,
-                              std::span<const std::int32_t> next) {
+                              std::span<const std::int32_t> next, std::uint32_t prompt_tokens) {
+    const auto call_tokens = std::accumulate(
+        pieces.begin(), pieces.end(), std::size_t{0},
+        [](std::size_t n, const PromptPiece& piece) { return n + piece.tokens.size(); });
+    impl_->prefill_tokens = std::max(prompt_tokens, static_cast<std::uint32_t>(call_tokens));
     impl_->settle_mtp();
     impl_->forward_pieces(pieces, next);
 }
@@ -15062,13 +15103,16 @@ void Executor::forward_pieces(std::span<const PromptPiece> pieces,
 void Executor::forward_branches(std::uint32_t sequence, const SequenceSnapshot& at,
                                 std::span<const std::int32_t> tokens,
                                 std::span<const std::uint32_t> lengths) {
+    impl_->prefill_tokens = static_cast<std::uint32_t>(tokens.size());
     impl_->settle_mtp();
     impl_->forward_branches(sequence, at, tokens, lengths);
 }
 
 void Executor::forward_prompt_branches(std::uint32_t sequence, std::uint32_t prompt,
                                        SequenceSnapshot& at, std::span<const std::int32_t> tokens,
-                                       std::span<const std::uint32_t> lengths) {
+                                       std::span<const std::uint32_t> lengths,
+                                       std::uint32_t prompt_tokens) {
+    impl_->prefill_tokens = std::max(prompt_tokens, static_cast<std::uint32_t>(tokens.size()));
     impl_->settle_mtp();
     impl_->forward_prompt_branches(sequence, prompt, at, tokens, lengths);
 }
@@ -15265,6 +15309,8 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
         const auto staged = impl_->misses->stats();
         out.cpu_routes += staged.cpu_pairs;
         out.copied_bytes += staged.staged_bytes;
+        out.prompt_d2h_bytes += staged.prompt_d2h_bytes;
+        out.prompt_h2d_bytes += staged.prompt_h2d_bytes;
         out.miss_requests   = staged.requests;
         out.miss_service_ns = std::uint64_t(staged.service_seconds * 1e9);
         out.miss_read_bytes = staged.buffered_bytes;

@@ -16,6 +16,7 @@
 #include "core/pinned_memory.h"
 #include "models/qwen4_exp/expert_files.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
+#include "runtime/engine/diagnostics.h"
 
 #include <cuda/atomic>
 #include <cuda_bf16.h>
@@ -46,6 +47,13 @@ constexpr std::uint64_t kAlign = 256;
 // Disk experts with direct reads: each rank's window, at least its largest projection's covers.
 constexpr std::uint64_t kMissWindowBytes = 64ULL << 20;
 constexpr int kRanges          = int(std::tuple_size_v<ExpertCache::Ranges>);
+
+// Prompt-width CPU share (MissOptions::prefill_cpu_share): the fitted rule takes no share until
+// this many prompt calls have fitted it (a fixed share applies from the first), and the call's
+// compacted product buffer holds at most this many bytes (the planner caps the CPU's pairs to
+// fit, fewest-pair experts first).
+constexpr std::uint32_t kPrefillWarmupCalls  = 4;
+constexpr std::uint64_t kPrefillProductBytes = 128ULL << 20;
 
 constexpr std::int64_t kKeepAliveNs = std::chrono::nanoseconds(kMissKeepAlive).count();
 constexpr std::int64_t kCpuSpinNs   = std::chrono::nanoseconds(std::chrono::milliseconds(500)).count();
@@ -259,6 +267,10 @@ struct ExpertMisses::Impl {
         std::vector<DirectRead> window_reads;
         std::unique_ptr<PinnedHostBuffer> patches;      // one request's table changes
         cudaStream_t copies    = nullptr;
+        // Prompt full-plane activation D2H copies and the events they record, on a stream of their
+        // own so a copy is not ordered behind the GPU rounds' expert H2D copies on
+        // `copies` (the executor's waits would then wait for that whole layer's copies).
+        cudaStream_t window_copies = nullptr;
         // With the copy kernel: the copies of the request being served, published to the launch a
         // narrow call enqueues on its stream before its second stage (await), and the request last
         // published.
@@ -284,6 +296,19 @@ struct ExpertMisses::Impl {
         ExpertSplit wide_split;
         cudaEvent_t wide_copying = nullptr, wide_copied = nullptr;
         double wide_megabytes    = 0; // the last wide call's timed copies, 0 when none
+        // Prompt-width CPU share: the split fitted to the prompt calls' own copies and CPU product
+        // phases (copy waits and the GPU rounds' host enqueue are not CPU time), the call's input
+        // (begin()'s `m`, device memory, read by the full-plane D2H copy until stage_wide takes
+        // it), its one full input plane and the events its copy records on `window_copies`.
+        ExpertSplit prompt_split;
+        const void* wide_input = nullptr;
+        std::unique_ptr<PinnedHostBuffer> host_pw;
+        std::array<cudaEvent_t, 2> win_copied{};
+        std::array<cudaEvent_t, 2> win_copy_begun{};
+        std::array<std::uint64_t, 2> win_copy_bytes{};
+        // The call's prompt-share traffic so far: activations copied D2H and compacted products
+        // copied H2D, added to the request-log counters when the call ends.
+        std::uint64_t prompt_d2h = 0, prompt_h2d = 0;
     };
 
     DeviceContext& device;
@@ -300,6 +325,12 @@ struct ExpertMisses::Impl {
     std::uint32_t narrow_tokens = 0;   // tokens of the widest narrow call
     std::uint32_t cpu_tokens    = 0;   // tokens of the widest call the CPU shares
     std::uint32_t max_rounds    = 0;   // rounds of the widest wide call
+    // Prompt-width CPU share (MissOptions::prefill_cpu_share): on for GGUF host experts with a
+    // CPU pool; prefill_pairs caps the call's compacted products' rows, prefill_calls the prompt
+    // calls the fitted rule has seen.
+    bool prefill_cpu    = false;
+    std::uint32_t prefill_pairs  = 0;
+    std::uint32_t prefill_calls  = 0;
     std::uint64_t half_bytes = 0, file_half_bytes = 0;
     std::unique_ptr<CpuSpinPool> pool;
     ops::GgufCpuBackend backend = ops::GgufCpuBackend::Automatic;
@@ -358,6 +389,13 @@ struct ExpertMisses::Impl {
     // Rows per task are a multiple of 16: 64 bytes of a task's FP32 outputs.
     static constexpr int kRowQuantum = 16;
     std::vector<CpuExpert> cpu_experts;
+    // The prompt call's expert-major tiles (compute_prompt), reused across calls: slot i holds one
+    // expert tile, its global token ids and its call pair ids; activation and row buffers keep
+    // their capacity so a new call allocates only what is larger.
+    std::vector<CpuExpert> pw_jobs;
+    // Which of a call's tokens `shared` is quantized for (compute_cpu): only the tokens its CPU
+    // experts route.
+    std::vector<std::uint8_t> token_used;
     ops::GgufCpuActivation shared, shared_up; // the request's tokens, quantized once per format
     std::vector<Piece> pieces;
     std::vector<RowPart> parts;
@@ -385,6 +423,8 @@ struct ExpertMisses::Impl {
         if (options.token_capacity == 0 || options.token_capacity > (1U << 16) || layers.empty() ||
             !std::isfinite(options.cpu_share) || options.cpu_share < 0 ||
             options.cpu_share > 1 || (options.cpu_balance && options.cpu_share != 0) ||
+            !std::isfinite(options.prefill_cpu_share) || options.prefill_cpu_share < 0 ||
+            options.prefill_cpu_share > 1 ||
             options.tail_skip_rank >= std::uint32_t(kMaxExpertsPerToken)) {
             throw std::invalid_argument("expert misses: invalid capacity, CPU share or tail skip");
         }
@@ -504,6 +544,23 @@ struct ExpertMisses::Impl {
                              return std::all_of(layer.projections.begin(), layer.projections.end(),
                                                 [](const auto& p) { return ops::gguf_cpu_supported(p.format); });
                          });
+        // The prompt-width share (a single-chunk prompt's wide calls): host experts in memory --
+        // a disk expert's prompt-tile read is a follow-up -- and a layer the CPU supports.
+        // It brings its own CPU pool when the narrow share has none.
+        prefill_cpu = (options.prefill_cpu_share > 0 || options.prefill_balance) && !disk &&
+                      std::any_of(layers.begin(), layers.end(), [](const MissLayer& layer) {
+                          return layer.latent_width == 0 &&
+                                 std::all_of(layer.projections.begin(), layer.projections.end(),
+                                             [](const auto& p) {
+                                                 return ops::gguf_cpu_supported(p.format);
+                                             });
+                      });
+        // The prompt share's cap on a call's compacted product rows.
+        if (prefill_cpu) {
+            prefill_pairs = std::min(
+                pair_capacity,
+                ExpertSplit::prompt_pair_rows(kPrefillProductBytes, std::uint32_t(product_width * 4)));
+        }
         for (std::size_t r = 0; r < ranks.size(); ++r) {
             Rank& rank = ranks[r];
             if (!rank.used) { continue; }
@@ -519,10 +576,13 @@ struct ExpertMisses::Impl {
             rank.tables        = std::make_unique<PinnedHostBuffer>(3 * kMaxExperts * sizeof(void*));
             std::memset(rank.tables->data(), 0, rank.tables->size());
             rank.missing_ids   = std::make_unique<PinnedHostBuffer>(narrow_pairs * 4);
-            rank.product_pairs = std::make_unique<PinnedHostBuffer>(cpu_pairs * 4);
+            rank.product_pairs = std::make_unique<PinnedHostBuffer>(
+                std::max<std::size_t>(cpu_pairs, prefill_pairs) * 4);
             rank.product_count = std::make_unique<PinnedHostBuffer>(64);
             rank.products      = std::make_unique<PinnedHostBuffer>(
-                cpu ? cpu_pairs * product_width * 4 : 64);
+                cpu || prefill_cpu
+                    ? std::max<std::size_t>(cpu_pairs, prefill_pairs) * product_width * 4
+                    : 64);
             rank.host_ids      = std::make_unique<PinnedHostBuffer>(std::size_t(pair_capacity) * 4);
             rank.host_missing  = std::make_unique<PinnedHostBuffer>(kMaxExperts * 4);
             rank.host_m        = cpu ? std::make_unique<PinnedHostBuffer>(input_bytes) : nullptr;
@@ -533,6 +593,15 @@ struct ExpertMisses::Impl {
                 std::memset(rank.route_stamps->data(), 0, rank.route_stamps->size());
                 rank.route_next = DeviceBuffer(4);
                 rank.route_next.fill(0);
+            }
+            if (prefill_cpu) {
+                // One bounded plane for the widest prompt's BF16 input. Expert-major jobs read it
+                // after one D2H copy; the same plane serves every tile.
+                rank.host_pw = std::make_unique<PinnedHostBuffer>(
+                    std::size_t(options.token_capacity) * kMaxHidden * 2);
+                CUDA_CHECK(cudaEventCreate(&rank.win_copied[0]));
+                CUDA_CHECK(cudaEventCreate(&rank.win_copy_begun[0]));
+                rank.window_copies = create_copy_stream();
             }
             if (max_rounds > 0) {
                 rank.round_ids = std::make_unique<PinnedHostBuffer>(std::size_t(max_rounds) *
@@ -568,7 +637,7 @@ struct ExpertMisses::Impl {
                 if (options.cpu_balance) { CUDA_CHECK(cudaEventCreate(&rank.copying)); }
                 CUDA_CHECK(cudaEventCreateWithFlags(&rank.copied, timing));
             }
-            if (options.cpu_balance && cpu && max_rounds > 0) {
+            if (options.cpu_balance && max_rounds > 0) {
                 CUDA_CHECK(cudaEventCreate(&rank.wide_copying));
                 CUDA_CHECK(cudaEventCreate(&rank.wide_copied));
             }
@@ -586,8 +655,7 @@ struct ExpertMisses::Impl {
             for (auto& rank : ranks) { rank.window.reset(); }
         }
         FilePoolPlace place;
-        if (cpu) {
-            // By default one thread per physical core, this service's included; pinned, since the
+        if (cpu || prefill_cpu) {            // By default one thread per physical core, this service's included; pinned, since the
             // products read the experts at memory speed and a core's two threads share its loads.
             // With every expert on disk they compute from bytes just read.
             const auto devices = std::uint32_t(ranks.size());
@@ -620,12 +688,19 @@ struct ExpertMisses::Impl {
         if (service.joinable()) { service.join(); }
         for (auto& rank : ranks) {
             if (rank.copies) { cudaStreamDestroy(rank.copies); }
+            if (rank.window_copies) { cudaStreamDestroy(rank.window_copies); }
             if (rank.copying) { cudaEventDestroy(rank.copying); }
             if (rank.copied) { cudaEventDestroy(rank.copied); }
             if (rank.window_free) { cudaEventDestroy(rank.window_free); }
             if (rank.split_done) { cudaEventDestroy(rank.split_done); }
             if (rank.wide_copying) { cudaEventDestroy(rank.wide_copying); }
             if (rank.wide_copied) { cudaEventDestroy(rank.wide_copied); }
+            for (cudaEvent_t event : rank.win_copied) {
+                if (event) { cudaEventDestroy(event); }
+            }
+            for (cudaEvent_t event : rank.win_copy_begun) {
+                if (event) { cudaEventDestroy(event); }
+            }
             for (cudaEvent_t event : rank.round_copied) {
                 if (event) { cudaEventDestroy(event); }
             }
@@ -863,21 +938,42 @@ struct ExpertMisses::Impl {
         }
         return {p.format, job.bytes[k], p.row_bytes, p.rows, p.k};
     }
-
+    // The four pool phases of one compute_cpu call, microseconds: the shared quantization and the
+    // per-expert setup, the gate and up rows, the SwiGLU and middle quantization, and the down
+    // rows, plus the wall the calling thread spent in `side` (the GPU rounds' host enqueue, which
+    // the gate and up phase overlaps its work with). The prompt share's debug line names them: a
+    // call far from its experts' pairs is either blocked in the round enqueue or waiting on a
+    // straggler worker, and only the split tells which. The planner's line stays the same total.
+    struct CpuPhases {
+        double quantize = 0;
+        double gate_up  = 0;
+        double swiglu   = 0;
+        double down     = 0;
+        // The wall `side` took on the calling thread, inside the gate and up phase.
+        double side = 0;
+    };
     // The CPU's share of a request in four pool phases of about three tasks per thread: the
-    // request's tokens quantized once for the gate (and up) format, every expert's gate and up rows
-    // (while the calling thread runs `side`, the request's copies), the BF16 middle quantized for
-    // down, and the down rows straight into the products, the experts' pairs in turn. An expert
-    // routed by every token reads the shared inputs; any other copies its tokens' columns. Returns
-    // the microseconds the phases took, `side` left out. `pin`: the service thread takes the pool's
-    // first core; a wide call's thread, which drives the GPU, stays where it runs.
+    // request's tokens quantized once for the gate (and up) format, every expert-tile job's gate
+    // and up rows (while the calling thread runs `side`, the request's copies), the BF16 middle
+    // quantized for down, and the down rows straight into the products, the experts' pairs in turn.
+    // A job routed by every token reads the shared inputs; any other copies its tokens' columns.
+    // `jobs` contains the request's expert tiles (their global token ids index `input`, the BF16
+    // plane of at least `capacity` tokens); each job's own activation holds its rows and grows to
+    // the widest fan-in its slot serves, and `first` the running product row the compacted products
+    // append at (its pair ids at product_pairs). Returns the microseconds its phases took, the
+    // second one including the `side` wall it overlaps (the phases split is in `phases`, for the
+    // debug line). `pin`: the service thread takes the pool's first core; a wide call's thread, which
+    // drives the GPU, stays where it runs.
     template <class Side>
-    double compute_cpu(const MissLayer& layer, Rank& rank, Side&& side, bool pin = true) {
+    double compute_cpu(const MissLayer& layer, Rank& rank, std::span<CpuExpert> jobs,
+                       const std::uint16_t* input, int capacity, std::int32_t& first, Side&& side,
+                       bool pin, CpuPhases* phases = nullptr) {
         using Clock                   = std::chrono::steady_clock;
         const auto started            = Clock::now();
-        const auto* m                 = static_cast<const std::uint16_t*>(rank.host_m->data());
+        const auto* m                 = input;
         auto* products                = static_cast<float*>(rank.products->data());
         auto* product_pairs           = static_cast<std::int32_t*>(rank.product_pairs->data());
+        double side_us                = 0;
         const auto& gate_p            = layer.projections[0];
         const auto& up_p              = layer.projections[1];
         const auto& down_p            = layer.projections[2];
@@ -885,24 +981,31 @@ struct ExpertMisses::Impl {
         // The layer's hidden and middle widths: 2560 and 640, or 2048 and 512.
         const int hidden              = down_p.rows;
         const int width               = gate_p.rows;
-        // The call's tokens, and one expert's: a narrow call's, or a wide call's at most
-        // kGgufMoeVectorPairs (the CPU takes no expert with more).
-        const int capacity            = int(cpu_tokens);
-        const int expert_capacity     = std::max(int(narrow_tokens), int(ops::kGgufMoeVectorPairs));
         constexpr int kGroupsPerPiece = 16; // 512 values
         const int hidden_pieces       = hidden / 32 / kGroupsPerPiece;
         int token_count               = 0;
-        for (const auto& job : cpu_experts) {
+        for (const auto& job : jobs) {
             for (const auto t : job.tokens) { token_count = std::max(token_count, int(t) + 1); }
         }
-        if (shared.k() != hidden) { shared = ops::GgufCpuActivation(capacity, hidden); }
+        // Only the tokens a CPU expert routes are quantized: other columns are never read (narrow
+        // calls leave out the tokens of cached-only routes too).
+        token_used.assign(std::size_t(token_count), 0);
+        for (const auto& job : jobs) {
+            for (const auto t : job.tokens) { token_used[std::size_t(t)] = 1; }
+        }
+        if (shared.k() != hidden || shared.capacity() < capacity) {
+            shared = ops::GgufCpuActivation(capacity, hidden);
+        }
         shared.reset(gate_p.format, token_count);
         if (own_up) {
-            if (shared_up.k() != hidden) { shared_up = ops::GgufCpuActivation(capacity, hidden); }
+            if (shared_up.k() != hidden || shared_up.capacity() < capacity) {
+                shared_up = ops::GgufCpuActivation(capacity, hidden);
+            }
             shared_up.reset(up_p.format, token_count);
         }
         pieces.clear();
         for (int t = 0; t < token_count; ++t) {
+            if (token_used[std::size_t(t)] == 0) { continue; }
             for (int piece = 0; piece < hidden_pieces; ++piece) {
                 pieces.push_back({0, t, piece, false});
                 if (own_up) { pieces.push_back({0, t, piece, true}); }
@@ -917,22 +1020,19 @@ struct ExpertMisses::Impl {
                                    piece.part * kGroupsPerPiece, (piece.part + 1) * kGroupsPerPiece);
             },
             [] {}, pin);
-        std::int32_t first = 0;
-        for (auto& job : cpu_experts) {
+        for (auto& job : jobs) {
             const int n     = static_cast<int>(job.tokens.size());
             job.every_token = n == token_count;
             for (int j = 0; j < n && job.every_token; ++j) {
                 job.every_token = job.tokens[std::size_t(j)] == j;
             }
             if (!job.every_token) {
-                if (job.input.k() != hidden) {
-                    job.input = ops::GgufCpuActivation(expert_capacity, hidden);
-                }
+                // A tile that does not cover the shared token range gets its own activation rows;
+                // the slot grows to the widest tile it serves.
+                job.input.fit(n, hidden);
                 job.input.reset(gate_p.format, n);
                 if (own_up) {
-                    if (job.input_up.k() != hidden) {
-                        job.input_up = ops::GgufCpuActivation(expert_capacity, hidden);
-                    }
+                    job.input_up.fit(n, hidden);
                     job.input_up.reset(up_p.format, n);
                 }
                 for (int j = 0; j < n; ++j) {
@@ -943,10 +1043,9 @@ struct ExpertMisses::Impl {
                 }
             }
             if (job.middle.k() != width) {
-                job.middle = ops::GgufCpuActivation(expert_capacity, width);
+                job.middle = ops::GgufCpuActivation(capacity, width);
             }
-            job.middle.reset(cpu_matrix(down_p, job, 2).format, n);
-            job.gate.resize(std::size_t(n) * width);
+            job.middle.reset(cpu_matrix(down_p, job, 2).format, n);            job.gate.resize(std::size_t(n) * width);
             job.up.resize(std::size_t(n) * width);
             job.middle_bf16.resize(std::size_t(n) * width);
             job.first = first;
@@ -954,8 +1053,7 @@ struct ExpertMisses::Impl {
             first += n;
         }
         const auto quantized = Clock::now();
-        parts.clear();
-        for (const auto& job : cpu_experts) {
+        parts.clear();        for (const auto& job : jobs) {
             const double cost = ExpertSplit::cpu_work(1.0, int(job.tokens.size()));
             parts.push_back({width, cost});
             parts.push_back({width, cost});
@@ -965,7 +1063,7 @@ struct ExpertMisses::Impl {
             tasks.size(),
             [&](std::size_t index) {
                 const RowTask& task = tasks[index];
-                auto& job           = cpu_experts[task.part / 2];
+                auto& job           = jobs[task.part / 2];
                 const bool is_up    = (task.part & 1U) != 0;
                 const auto& p       = is_up ? up_p : gate_p;
                 const ops::GgufCpuMatrix w{p.format, job.bytes[is_up ? 1 : 0], p.row_bytes, p.rows,
@@ -975,14 +1073,23 @@ struct ExpertMisses::Impl {
                 ops::gguf_cpu_rows(w, x, task.begin, task.end, (is_up ? job.up : job.gate).data(),
                                    width, backend);
             },
-            side, pin);
+            [&] {
+                // The GPU rounds' host enqueue runs here, on this thread, while the workers run the
+                // gate and up rows: its wall is charged to `side`, not to the CPU's products.
+                const auto began = Clock::now();
+                side();
+                side_us += std::chrono::duration<double, std::micro>(Clock::now() - began).count();
+            },
+            pin);
         const double rows_us =
             std::chrono::duration<double, std::micro>(pool->finished() - quantized).count();
         const auto middle = Clock::now();
+        // The SwiGLU and middle quantization phase, whose wall the split below names too.
+        double swiglu_us = 0;
         // The middle in BF16, as the GPU's up kernel stores it before quantizing it.
         pieces.clear();
-        for (std::uint32_t i = 0; i < cpu_experts.size(); ++i) {
-            for (int j = 0; j < int(cpu_experts[i].tokens.size()); ++j) {
+        for (std::uint32_t i = 0; i < jobs.size(); ++i) {
+            for (int j = 0; j < int(jobs[i].tokens.size()); ++j) {
                 pieces.push_back({i, j, 0, false});
             }
         }
@@ -990,7 +1097,7 @@ struct ExpertMisses::Impl {
             pieces.size(),
             [&](std::size_t index) {
                 const Piece& piece   = pieces[index];
-                auto& job            = cpu_experts[piece.job];
+                auto& job            = jobs[piece.job];
                 const std::size_t at = std::size_t(piece.token) * width;
                 if (!layer.expert_scales.empty()) {
                     const float* scale = layer.expert_scales.data() + 3 * std::size_t(job.expert);
@@ -1009,8 +1116,10 @@ struct ExpertMisses::Impl {
                 job.middle.quantize_bf16(piece.token, job.middle_bf16.data() + at, 0, width / 32);
             },
             [] {}, pin);
+        swiglu_us = std::chrono::duration<double, std::micro>(Clock::now() - middle).count();
+        const auto downs = Clock::now();
         parts.clear();
-        for (const auto& job : cpu_experts) {
+        for (const auto& job : jobs) {
             parts.push_back({hidden, ExpertSplit::cpu_work(1.0, int(job.tokens.size()))});
         }
         tasks = row_tasks(parts, pool->threads(), kRowQuantum);
@@ -1018,9 +1127,8 @@ struct ExpertMisses::Impl {
             tasks.size(),
             [&](std::size_t index) {
                 const RowTask& task = tasks[index];
-                auto& job           = cpu_experts[task.part];
-                ops::gguf_cpu_rows(cpu_matrix(down_p, job, 2), job.middle, task.begin, task.end,
-                                   products + std::size_t(job.first) * hidden, hidden, backend);
+                auto& job           = jobs[task.part];
+                ops::gguf_cpu_rows(cpu_matrix(down_p, job, 2), job.middle, task.begin, task.end,                                   products + std::size_t(job.first) * hidden, hidden, backend);
                 if (!layer.expert_scales.empty()) {
                     const float scale = layer.expert_scales[3 * std::size_t(job.expert) + 2];
                     for (std::size_t t = 0; t < job.tokens.size(); ++t) {
@@ -1034,6 +1142,16 @@ struct ExpertMisses::Impl {
         *static_cast<std::int32_t*>(rank.product_count->data()) = first;
 
         const auto done = Clock::now();
+        if (phases != nullptr) {
+            const auto microseconds = [](auto from, auto to) {
+                return std::chrono::duration<double, std::micro>(to - from).count();
+            };
+            phases->quantize += microseconds(started, quantized);
+            phases->gate_up += microseconds(quantized, middle);
+            phases->swiglu += swiglu_us;
+            phases->down += microseconds(downs, done);
+            phases->side += side_us;
+        }
         return std::chrono::duration<double, std::micro>(quantized - started).count() + rows_us +
                std::chrono::duration<double, std::micro>(done - middle).count();
     }
@@ -1165,9 +1283,95 @@ struct ExpertMisses::Impl {
     template <class Side>
     double compute(const MissLayer& layer, Rank& rank, std::uint32_t tokens, Side&& side,
                    bool pin = true) {
-        return layer.latent_width > 0
-                   ? compute_latent_cpu(layer, rank, tokens, std::forward<Side>(side), pin)
-                   : compute_cpu(layer, rank, std::forward<Side>(side), pin);
+        if (layer.latent_width > 0) {
+            return compute_latent_cpu(layer, rank, tokens, std::forward<Side>(side), pin);
+        }
+        std::int32_t first = 0;
+        return compute_cpu(layer, rank, cpu_experts, static_cast<const std::uint16_t*>(
+                                                       rank.host_m->data()),
+                           int(cpu_tokens), first, std::forward<Side>(side), pin);
+    }
+
+    // One prompt-wide CPU call's timing: the product phases (copy waits and the GPU rounds' host
+    // enqueue excluded), the whole call's wall time, its expert-tile jobs and widest tile.
+    struct PromptTiming {
+        double cpu_microseconds  = 0;
+        double wall_microseconds = 0;
+        std::size_t jobs         = 0;
+        int widest_expert        = 0;
+        CpuPhases phases;
+    };
+
+    // The CPU's share of a prompt-wide call. The complete BF16 input plane crosses once on the
+    // rank's own copy stream. ExpertSplit::prompt_cpu_tiles then groups all of an expert's pairs
+    // before cutting only at kCpuExpertTileTokens distinct tokens: an expert with at most 16 such
+    // tokens is one job, and its overflow continues in the next job. All tiles are submitted to
+    // compute_cpu together, so their products append through product_pairs and the second stage's
+    // fixed-point merge is independent of their order. `issue` runs during the first row phase.
+    template <class Side>
+    PromptTiming compute_prompt(const MissLayer& layer, Rank& rank, std::uint32_t tokens,
+                                const void* source, Side&& issue) {
+        using Clock = std::chrono::steady_clock;
+        const auto started = Clock::now();
+        const int hidden = layer.projections[2].rows;
+        const std::size_t plane_bytes = std::size_t(tokens) * std::size_t(hidden) * 2;
+        auto* plane = static_cast<std::byte*>(rank.host_pw->data());
+        const auto* ids = static_cast<const std::int32_t*>(rank.host_ids->data());
+        const std::uint32_t pairs = tokens * layer.top;
+
+        std::vector<std::int32_t> experts;
+        experts.reserve(cpu_experts.size());
+        std::array<int, kMaxExperts> source_of;
+        source_of.fill(-1);
+        for (std::size_t i = 0; i < cpu_experts.size(); ++i) {
+            const auto expert = cpu_experts[i].expert;
+            experts.push_back(expert);
+            if (expert >= 0 && expert < kMaxExperts) { source_of[std::size_t(expert)] = int(i); }
+        }
+        const auto tiles = ExpertSplit::prompt_cpu_tiles({ids, pairs}, tokens, int(layer.top), experts);
+        std::size_t active = 0, widest = 0;
+        for (const auto& tile : tiles) {
+            if (tile.expert < 0 || tile.expert >= kMaxExperts ||
+                source_of[std::size_t(tile.expert)] < 0) {
+                throw std::logic_error("expert misses: prompt tile has no source expert");
+            }
+            if (active == pw_jobs.size()) { pw_jobs.emplace_back(); }
+            CpuExpert& job = pw_jobs[active++];
+            const auto& source_job = cpu_experts[std::size_t(source_of[std::size_t(tile.expert)])];
+            job.expert = tile.expert;
+            job.bytes  = source_job.bytes;
+            job.pairs  = tile.pairs;
+            job.tokens.clear();
+            job.tokens.reserve(tile.pairs.size());
+            for (const auto p : tile.pairs) { job.tokens.push_back(p / int(layer.top)); }
+            widest = std::max(widest, tile.pairs.size());
+        }
+
+        // The input is device memory produced before split_done. Copy the whole plane once and keep
+        // this stream independent of the GPU's expert copies.
+        CUDA_CHECK(cudaStreamWaitEvent(rank.window_copies, rank.split_done, 0));
+        CUDA_CHECK(cudaMemcpyAsync(plane, source, plane_bytes, cudaMemcpyDeviceToHost,
+                                   rank.window_copies));
+        rank.win_copy_bytes[0] = plane_bytes;
+        CUDA_CHECK(cudaEventRecord(rank.win_copied[0], rank.window_copies));
+        rank.prompt_d2h = plane_bytes;
+        CUDA_CHECK(ninfer::wait_for_event(rank.win_copied[0]));
+
+        std::int32_t first = 0;
+        CpuPhases phases;
+        double cpu_us = 0;
+        if (active != 0) {
+            cpu_us = compute_cpu(layer, rank, std::span<CpuExpert>(pw_jobs.data(), active),
+                                 reinterpret_cast<const std::uint16_t*>(plane), int(tokens), first,
+                                 issue, false, &phases);
+        } else {
+            issue();
+        }
+        *static_cast<std::int32_t*>(rank.product_count->data()) = first;
+        rank.prompt_h2d = std::uint64_t(first) * hidden * 4;
+        const auto done = Clock::now();
+        return {cpu_us, std::chrono::duration<double, std::micro>(done - started).count(), active,
+                int(widest), phases};
     }
 
     static double expert_megabytes(const MissLayer& layer, std::int32_t expert) {
@@ -1656,6 +1860,9 @@ struct ExpertMisses::Impl {
         if (wide) {
             CUDA_CHECK(cudaEventRecord(rank.split_done, stream));
             rank.wide_tokens = std::uint32_t(tokens);
+            // The prompt share's full-plane D2H copy reads the call's input from its device
+            // memory (stage_wide takes it; a share-off call leaves it set until the next begin).
+            rank.wide_input = m.data;
         } else {
             rank.cpu_input   = cpu_input;
             rank.kernel_call = copy_kernel && std::uint32_t(tokens) <= kernel_tokens;
@@ -1678,7 +1885,9 @@ struct ExpertMisses::Impl {
                 table->aligned16 = true;
             }
         }
-        call.products     = cpu_input ? static_cast<const float*>(rank.products->data()) : nullptr;
+        call.products = (cpu_input || wide)
+                            ? static_cast<const float*>(rank.products->data())
+                            : nullptr;
         call.pairs        = static_cast<const std::int32_t*>(rank.product_pairs->data());
         call.count        = static_cast<const std::int32_t*>(rank.product_count->data());
         // A wide call's products are counted once stage_wide has them.
@@ -1686,7 +1895,7 @@ struct ExpertMisses::Impl {
         return call;
     }
 
-    std::int32_t stage_wide(std::size_t index, cudaStream_t stream,
+    std::int32_t stage_wide(std::size_t index, cudaStream_t stream, bool prompt_call,
                             const std::function<void(const Tensor&)>& stage) {
         if (capturing(stream)) { throw std::logic_error("expert misses: a wide call runs eagerly"); }
         const auto started     = std::chrono::steady_clock::now();
@@ -1702,6 +1911,11 @@ struct ExpertMisses::Impl {
                 float milliseconds = 0;
                 CUDA_CHECK(cudaEventElapsedTime(&milliseconds, rank.wide_copying, rank.wide_copied));
                 rank.wide_split.copied(rank.wide_megabytes, 1e3 * double(milliseconds));
+                // The link's line serves the prompt share too: the same bus carries its bulk H2D
+                // expert copies.
+                if (prefill_cpu && options.prefill_balance) {
+                    rank.prompt_split.copied(rank.wide_megabytes, 1e3 * double(milliseconds));
+                }
             } else {
                 (void)cudaGetLastError();
             }
@@ -1719,13 +1933,18 @@ struct ExpertMisses::Impl {
         // The cache is offered the most used first, as a narrow call offers them.
         RoutedExperts in_use{};
         auto order = expert_demand({ids, pairs}, {list, missing},
-                                   past_routes(index, {list, missing}), in_use);
-        // The CPU's share: of the experts with at most kGgufMoeVectorPairs pairs, which the GPU
+                                   past_routes(index, {list, missing}), in_use);        // The CPU's share: of the experts with at most kGgufMoeVectorPairs pairs, which the GPU
         // would run on the vector products, the last of the order. The others reach the device.
+        // A prompt-wide call (wider than kCpuMissTokens) may instead share on every missing
+        // expert (MissOptions::prefill_cpu_share), the CPU taking them on the vector arithmetic
+        // in expert-major tiles while the GPU keeps its matrix kernel.
         std::size_t cpu_count = 0;
         // Experts in the files reach it too: they go before the pinned ones of few pairs.
-        const bool cpu = rank.host_m && tokens <= cpu_tokens && wide_cpu() && cpu_capable(layer);
-        if (cpu) {
+        const bool legacy = rank.host_m && tokens <= cpu_tokens && wide_cpu() && cpu_capable(layer);
+        const bool prompt = prompt_call && prefill_cpu && !legacy && tokens > cpu_tokens &&
+                            layer.latent_width == 0 && wide_cpu() && cpu_capable(layer) &&
+                            rank.wide_input != nullptr;
+        if (legacy) {
             const auto device_only = [&](const auto& entry) {
                 return entry.first > ops::kGgufMoeVectorPairs ||
                        std::any_of(layer.projections.begin(), layer.projections.end(),
@@ -1745,6 +1964,30 @@ struct ExpertMisses::Impl {
                 cpu_count = std::min(small, std::size_t(std::lround(double(small) *
                                                                     options.cpu_share)));
             }
+        } else if (prompt) {
+            ++prefill_calls;
+            std::vector<int> uses;
+            uses.reserve(order.size());
+            for (const auto& [n, expert] : order) { uses.push_back(n); }
+            // The fitted rule takes no share until it has seen enough prompt calls; a fixed
+            // share applies from the first, the same experts every run (fewest pairs first).
+            if (!options.prefill_balance) {
+                cpu_count = std::size_t(std::lround(double(order.size()) *
+                                                    options.prefill_cpu_share));
+            } else if (prefill_calls < kPrefillWarmupCalls) {
+                cpu_count = 0;
+            } else {
+                // The whole input plane crosses once; expert-major tiles determine weight reads.
+                double megabytes = 0;
+                for (const auto& entry : order) { megabytes += expert_megabytes(layer, entry.second); }
+                if (!order.empty()) { megabytes /= double(order.size()); }
+                cpu_count = rank.prompt_split.cpu_count_prompt(
+                    uses, megabytes, tokens, layer.projections[2].rows,
+                    std::uint32_t(layer.projections[2].rows) * 4);
+            }
+            // The call's compacted products must fit the product buffer: the share gives way from
+            // its most-paired expert first.
+            cpu_count = ExpertSplit::cap_prompt_pairs(uses, cpu_count, prefill_pairs);
         }
         const std::size_t gpu_count = order.size() - cpu_count;
         // Admitted experts join the first round; the others fill rounds of half the staging. The
@@ -1836,6 +2079,9 @@ struct ExpertMisses::Impl {
         std::int32_t cpu_pairs = 0;
         if (cpu_count > 0) {
             cpu_until.store(now_ns() + kCpuSpinNs, std::memory_order_relaxed);
+            // The CPU workers spin while the call's windows compute: a wide call posts no
+            // doorbell, so wake the service itself to turn their spin on.
+            keep_alive();
             cpu_experts.resize(cpu_count);
             double work = 0;
             for (std::size_t i = 0; i < cpu_count; ++i) {
@@ -1857,8 +2103,50 @@ struct ExpertMisses::Impl {
                         cpu_source(layer.projections[std::size_t(k)], job.expert));
                 }
             }
-            const double microseconds = compute(layer, rank, tokens, issue, false);
-            if (options.cpu_balance) { rank.wide_split.computed(work, microseconds); }
+            double cpu_microseconds  = 0;
+            double wall_microseconds = 0;
+            std::size_t jobs         = 0;
+            int widest_expert        = 0;
+            CpuPhases phases;
+            if (prompt) {
+                const PromptTiming timing =
+                    compute_prompt(layer, rank, tokens, rank.wide_input, issue);
+                cpu_microseconds  = timing.cpu_microseconds;
+                wall_microseconds = timing.wall_microseconds;
+                jobs              = timing.jobs;
+                widest_expert     = timing.widest_expert;
+                phases            = timing.phases;
+            } else {
+                cpu_microseconds  = compute(layer, rank, tokens, issue, false);
+                wall_microseconds = cpu_microseconds;
+            }
+            rank.wide_input = nullptr;
+            if (prompt) {
+                // The planner's CPU line takes the CPU product phases only: copy waits and the
+                // GPU rounds' host enqueue are not CPU work.
+                if (options.prefill_balance) {
+                    rank.prompt_split.computed(work, cpu_microseconds);
+                }
+                if (options.diagnostic.callback) {
+                    ninfer::runtime::publish_diagnostic(
+                        options.diagnostic, DiagnosticLevel::Debug,
+                        "qwen4_exp: prompt layer %zu, %u tokens: the CPU computes %zu of %zu "
+                        "missing experts (%d pairs, %zu expert tile%s of %d tokens, widest tile "
+                        "%d pairs), "
+                        "%.1f MiB of expert copies avoided for %.1f MiB D2H and %.1f MiB H2D in "
+                        "%.1f ms CPU (%.1f ms wall): quantize %.1f, gate and up %.1f (rounds' host "
+                        "enqueue %.1f of it), middle %.1f, down %.1f ms",
+                        index, tokens, cpu_count, order.size(), cpu_pairs, jobs,
+                        jobs == 1 ? "" : "s", kCpuExpertTileTokens, widest_expert,
+                        double(cpu_count) * double(staged_size(layer)) / 1048576.0,
+                        double(rank.prompt_d2h) / 1048576.0, double(rank.prompt_h2d) / 1048576.0,
+                        cpu_microseconds / 1000.0, wall_microseconds / 1000.0,
+                        phases.quantize / 1000.0, phases.gate_up / 1000.0, phases.side / 1000.0,
+                        phases.swiglu / 1000.0, phases.down / 1000.0);
+                }
+            } else if (options.cpu_balance) {
+                rank.wide_split.computed(work, cpu_microseconds);
+            }
         } else {
             issue();
         }
@@ -1872,6 +2160,10 @@ struct ExpertMisses::Impl {
         counters.computed += cpu_count;
         counters.cpu_pairs += std::uint64_t(cpu_pairs);
         counters.staged_bytes += bytes;
+        if (prompt) {
+            counters.prompt_d2h_bytes += rank.prompt_d2h;
+            counters.prompt_h2d_bytes += rank.prompt_h2d;
+        }
         counters.service_seconds += seconds;
         return cpu_pairs;
     }
@@ -1971,9 +2263,10 @@ ExpertMisses::Call ExpertMisses::begin(std::size_t layer, const Tensor& ids, con
     return impl_->begin(layer, ids, m, tokens, banks, stream);
 }
 void ExpertMisses::await(std::size_t layer, cudaStream_t stream) { impl_->await(layer, stream); }
-std::int32_t ExpertMisses::stage_wide(std::size_t layer, cudaStream_t stream,
-                                      const std::function<void(const Tensor& missing_ids)>& stage) {
-    return impl_->stage_wide(layer, stream, stage);
+std::int32_t ExpertMisses::stage_wide(
+    std::size_t layer, cudaStream_t stream, bool prompt,
+    const std::function<void(const Tensor& missing_ids)>& stage) {
+    return impl_->stage_wide(layer, stream, prompt, stage);
 }
 void ExpertMisses::keep_alive() { impl_->keep_alive(); }
 

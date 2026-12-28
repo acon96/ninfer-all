@@ -1,6 +1,8 @@
 #pragma once
 
 #include "models/mistral5/kv_rows.h"
+
+#include <ninfer/engine_options.h>
 #include "models/mistral5/lora.h"
 #include "ninfer/kv_cache_storage.h"
 #include "models/mistral5/model.h"
@@ -57,6 +59,8 @@ struct Options {
     // rest (cpu_experts.h). Unset: each call splits its misses by measured CPU and bus speeds.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads{}; // 0: pool_cpu_count()
+    // --expert-prefill-cpu-share (core/expert_delivery.h).
+    PromptCpuOptions prompt_cpu;
     ExpertDiskReads disk{};
     // Expert parallelism over every device of the context (--tensor-parallel, host or disk
     // experts): each device serves a contiguous share of every layer's routed experts from a
@@ -190,17 +194,21 @@ public:
     void set_lora(std::uint32_t sequence, std::span<const float> scales,
                   const std::array<std::uint64_t, 2>& key);
     std::array<std::uint64_t, 2> lora_key(std::uint32_t sequence) const;
+    // `prompt_tokens` is the uncached prompt's total size before slicing (0: this call alone).
+    // It keeps a long prompt's short tail out of prompt CPU sharing.
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
-                 std::uint32_t state_at = 0);
+                 std::uint32_t state_at = 0, std::uint32_t prompt_tokens = 0);
     void score(std::uint32_t seq, std::span<const std::int32_t> tokens, std::size_t first,
                const LogitRows& take);
     void forward_branches(std::uint32_t seq, std::span<const std::int32_t> tokens,
                           std::span<const std::uint32_t> lengths);
     void forward_prompt_branches(std::uint32_t seq, std::span<const std::int32_t> prompt,
                                  std::span<const std::int32_t> tokens,
-                                 std::span<const std::uint32_t> lengths);
+                                 std::span<const std::uint32_t> lengths,
+                                 std::uint32_t prompt_tokens = 0);
 
-    void forward_pieces(std::span<const Piece> pieces);
+    // `prompt_tokens` sums the participating prompts' uncached extents before slicing.
+    void forward_pieces(std::span<const Piece> pieces, std::uint32_t prompt_tokens = 0);
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     Tensor logits(std::uint32_t rows) const;
 

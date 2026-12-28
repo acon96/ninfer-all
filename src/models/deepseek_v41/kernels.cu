@@ -2264,6 +2264,8 @@ void add_fixed(unsigned long long* sums, const void* products, const std::int32_
     check_launch("add_fixed");
 }
 
+
+
 void moe_combine(const MoeCombineArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
     moe_combine_kernel<<<dim3(blocks_for(args.hidden, 256), args.tokens), 256, 0, stream>>>(args);

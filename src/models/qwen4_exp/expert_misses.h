@@ -32,7 +32,13 @@
 // for disk-resident experts, the expert stream's shared pool (ExpertStream), whose victim may be
 // another layer's expert: its entries in that layer's tables are patched to none with the
 // admission's.
-
+// A prompt-width call (wider than kCpuMissTokens, a single-chunk prompt's chunk) may instead
+// leave a share of every missing expert to the CPU (MissOptions::prefill_cpu_share): the CPU
+// computes them in expert-major jobs on the vector arithmetic from compacted products the second
+// stage adds through their pair indices -- the prompt's last bits may then differ from a share-off
+// run (a fixed share stays reproducible run to run; a fitted one may not), and the GPU keeps the
+// matrix kernel for the rest. Each job groups one expert's pairs and cuts only at the 16-token
+// vector-row boundary. GGUF host experts only.
 #include "core/device.h"
 #include "core/expert_disk.h"
 #include "core/qtype.h"
@@ -40,6 +46,7 @@
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/expert_location.h"
+#include "ninfer/diagnostics.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include <array>
@@ -129,6 +136,19 @@ struct MissOptions {
     // Instead of a fixed share, each request gives the CPU the experts that make its copies and
     // its CPU products end soonest, by times fitted to the earlier requests.
     bool cpu_balance             = false;
+    // Prompt width: share of a prompt-wide call's (wider than kCpuMissTokens) missing experts the
+    // CPU computes on the vector arithmetic in expert-major jobs (GGUF host experts; the prompt's
+    // last bits may differ from a share-off run, a fixed share stays reproducible run to run). 0
+    // (default): off -- such calls leave every miss to the GPU, as before.
+    double prefill_cpu_share     = 0.0;
+    // Instead of a fixed prompt share, the split whose copies, CPU products and activation/product
+    // traffic end soonest by times fitted to the earlier prompt calls (none until a minimum sample
+    // count: the first calls take no share). The CPU line takes the product phases only, and the
+    // activation traffic is the one full input plane.
+    bool prefill_balance         = false;
+    // Receives the prompt share's per-call debug line (experts taken, pairs, bytes avoided,
+    // D2H/H2D bytes, microseconds). Empty: no line.
+    DiagnosticObserver diagnostic;
     std::uint32_t cpu_threads    = 0; // 0: pool_cpu_count(), of disk experts file_pool_place()
     // Device staging per rank, two halves. Disk experts also take pinned file staging of two
     // halves, each the larger of a device half and a narrow call's every missing expert.
@@ -163,6 +183,9 @@ struct MissStats {
     std::uint64_t admitted    = 0; // of the staged, copied straight into cache slots
     std::uint64_t cpu_pairs   = 0;
     std::uint64_t staged_bytes = 0;
+    // Prompt-width share: activation bytes copied to the host and compacted product bytes copied
+    // back, the tuning metric beside cpu_pairs and staged_bytes (bytes spent vs. bytes saved).
+    std::uint64_t prompt_d2h_bytes = 0, prompt_h2d_bytes = 0;
     std::uint64_t buffered_bytes = 0, buffered_read_ns = 0;
     double service_seconds     = 0; // host time from a request to its readiness, summed
 };
@@ -205,13 +228,15 @@ public:
     // experts the GPU runs into device memory, straight into a cache slot when the tier admits it,
     // else into a half of the staging, a round of experts at a time, while CPU threads compute the
     // others (up to kCpuMissTokens tokens: a share of those with at most
-    // ops::kGgufMoeVectorPairs pairs). `stage` enqueues on `stream` a round's products over
-    // Call::missing_banks; `missing_ids` lists the round's pairs (-1 for the others). A round's
+    // ops::kGgufMoeVectorPairs pairs; wider calls explicitly marked as prompts take a share of
+    // every missing expert with MissOptions::prefill_cpu_share). `prompt` is the executor's lone,
+    // eligible prompt-share state, not a width inference. `stage` enqueues on `stream` a round's products
+    // over Call::missing_banks; `missing_ids` lists the round's pairs (-1 for the others). A round's
     // copies wait for the products of the round before it in the same half. Returns the pairs the
     // CPU computed, whose products Call::products holds once this returns (add them with
     // ops::moe_experts_gguf_add_products); 0 when none.
     [[nodiscard]] std::int32_t stage_wide(
-        std::size_t layer, cudaStream_t stream,
+        std::size_t layer, cudaStream_t stream, bool prompt,
         const std::function<void(const Tensor& missing_ids)>& stage);
     // Keeps the service (and the CPU workers) spinning for kMissKeepAlive; a pass calls it before
     // its first layer. Rethrows a service failure. Asleep, the service still looks for requests

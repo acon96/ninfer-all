@@ -1749,10 +1749,11 @@ struct SequenceCore<Instance>::Impl {
     void forward(Request& r, std::span<const TokenId> chunk, std::uint32_t logit_rows,
                  std::uint32_t state_at) {
         auto& executor = *instance.executor;
+        const auto prompt_tokens = static_cast<std::uint32_t>(r.prompt_tokens.size() - r.reused);
         if constexpr (kWholeUnits) {
             r.vision_seconds += instance.forward_units(
                 r.slot, models::qwen3_5::PreparedPromptAccess::view(r.prompt), r.prefilled, chunk,
-                logit_rows, state_at, encoded_media);
+                logit_rows, state_at, encoded_media, prompt_tokens);
         } else if constexpr (requires { typename Instance::NextPromptCall; }) {
             const auto end      = r.prefilled + static_cast<std::uint32_t>(chunk.size());
             const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
@@ -1764,11 +1765,22 @@ struct SequenceCore<Instance>::Impl {
                 next = {std::span<const TokenId>(r.prompt_tokens).subspan(end, n), next_images};
             }
             executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end), state_at,
-                             next);
+                             next, prompt_tokens);
         } else if constexpr (kCarriesImages) {
             const auto end = r.prefilled + static_cast<std::uint32_t>(chunk.size());
-            executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end),
-                             state_at);
+            if constexpr (requires { executor.forward(r.slot, chunk, logit_rows,
+                                                       chunk_images(r, r.prefilled, end), state_at,
+                                                       prompt_tokens); }) {
+                executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end),
+                                 state_at, prompt_tokens);
+            } else {
+                executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end),
+                                 state_at);
+            }
+        } else if constexpr (requires {
+                                 executor.forward(r.slot, chunk, logit_rows, state_at, prompt_tokens);
+                             }) {
+            executor.forward(r.slot, chunk, logit_rows, state_at, prompt_tokens);
         } else if constexpr (requires { executor.forward(r.slot, chunk, logit_rows, state_at); }) {
             executor.forward(r.slot, chunk, logit_rows, state_at);
         } else {
@@ -2213,7 +2225,15 @@ struct SequenceCore<Instance>::Impl {
                     prefill_state_at(r, r.prefilled));
             NINFER_CUDA_STAGE("prefill");
         } else if constexpr (kBranchesBesidePrompt) {
-            executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
+            if constexpr (requires {
+                              executor.forward_prompt_branches(r.slot, chunk, branch_tokens,
+                                                              lengths, prompt_n - r.reused);
+                          }) {
+                executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths,
+                                                 prompt_n - r.reused);
+            } else {
+                executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
+            }
         }
         end_prefill(request, n, 0, 1, lengths);
     }
@@ -2333,7 +2353,10 @@ struct SequenceCore<Instance>::Impl {
         std::vector<typename Instance::Piece> pieces;
         std::vector<std::uint32_t> columns;
         std::uint32_t rows = 0;
+        std::uint32_t prompt_tokens = 0;
         for (const Packed& p : packed) {
+            prompt_tokens += static_cast<std::uint32_t>(p.request->prompt_tokens.size() -
+                                                        p.request->reused);
             const Request& r = *p.request;
             const bool ends  = r.prefilled + p.tokens == r.prompt_tokens.size();
             typename Instance::Piece piece{
@@ -2347,7 +2370,11 @@ struct SequenceCore<Instance>::Impl {
             columns.push_back(ends ? rows++ : 0);
         }
         try {
-            executor.forward_pieces(pieces);
+            if constexpr (requires { executor.forward_pieces(pieces, prompt_tokens); }) {
+                executor.forward_pieces(pieces, prompt_tokens);
+            } else {
+                executor.forward_pieces(pieces);
+            }
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             for (std::size_t i = 1; i < packed.size(); ++i) { fail(packed[i].request, error); }
@@ -2469,7 +2496,17 @@ struct SequenceCore<Instance>::Impl {
         }
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
-        executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0U : 1U);
+        const auto rows = r.branch_fed + n < branch.tokens.size() ? 0U : 1U;
+        const auto extent = static_cast<std::uint32_t>(branch.tokens.size());
+        if constexpr (requires { executor.forward(r.slot, chunk, rows, 0U, extent); }) {
+            executor.forward(r.slot, chunk, rows, 0U, extent);
+        } else if constexpr (requires { executor.forward(r.slot, chunk, rows, {}, 0U, extent); }) {
+            executor.forward(r.slot, chunk, rows, {}, 0U, extent);
+        } else if constexpr (requires { executor.forward(r.slot, chunk, rows, {}, 0U, {}, extent); }) {
+            executor.forward(r.slot, chunk, rows, {}, 0U, {}, extent);
+        } else {
+            executor.forward(r.slot, chunk, rows);
+        }
         NINFER_CUDA_STAGE("prefill");
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;

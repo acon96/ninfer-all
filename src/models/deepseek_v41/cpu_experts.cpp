@@ -7,7 +7,9 @@
 #include "ops/linear/gguf/gguf_linear.h"
 // After the bridge, which brings the CUDA host definitions fixed_point.cuh's qualifiers need.
 #include "ops/common/fixed_point.cuh"
+#include "ops/moe_experts/gguf_window_experts.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -176,6 +178,50 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     return {
         std::size_t(tokens) * hidden_ * 8,
         std::chrono::duration<double, std::micro>(rows_done - started + (done - middle)).count()};
+}
+
+
+std::size_t CpuExperts::prompt_input_bytes(int hidden, int top_k, int tokens) {
+    return std::size_t(tokens) * hidden * 2 + std::size_t(tokens) * top_k * 4 +
+           std::size_t(tokens) * 4;
+}
+
+ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
+    const CpuExpertLayer& layer = layers_.at(work.layer);
+    const int pairs = int(work.ids.size());
+    const int top   = top_k_;
+    const int from  = std::max(0, work.token_begin * top);
+    const int to    = std::min(pairs, work.token_end * top);
+    if (work.token_end - work.token_begin <= 0 || from >= to ||
+        (to - from) % top != 0 || work.experts.empty()) {
+        throw std::invalid_argument("DeepSeek-V4.1 CPU experts: a window of whole tokens");
+    }
+    // The full prompt plane: its BF16 rows, the tile's pair route weights and its tokens' guard
+    // factors, back to back at the delivery's prompt_input_stride.
+    const auto* base       = reinterpret_cast<const std::uint8_t*>(work.inputs);
+    const std::size_t xb_bytes = std::size_t(work.token_end - work.token_begin) * hidden_ * 2;
+    const std::size_t w_bytes  = std::size_t(to - from) * 4;
+    const auto* weights      = reinterpret_cast<const float*>(base + xb_bytes);
+    const auto* scales       = reinterpret_cast<const float*>(base + xb_bytes + w_bytes);
+    const ops::GgufWindowLayer window_layer{layer.gate_up, layer.down, layer.gate_up_row_bytes,
+                                            layer.down_row_bytes, layer.split, layer.up,
+                                            layer.up_row_bytes};
+    const auto stats = ops::gguf_window_experts(
+        window_layer, work.experts, work.blobs, work.ids, work.scatter,
+        reinterpret_cast<const std::uint16_t*>(base), weights, work.token_begin, work.token_end,
+        top, hidden_, width_, reinterpret_cast<std::uint64_t*>(work.products), work.pool,
+        backend_,
+        [&](const float* gate, const float* up, std::size_t w, int token, int, std::size_t, int,
+            std::uint16_t* out) {
+            ops::gguf_cpu_clamped_swiglu_bf16(gate, up, w, scales[token], limit_, true, out,
+                                              backend_);
+        },
+        [&](int pair, std::size_t, int) { return weights[std::size_t(pair) - from]; },
+        work.tile_offsets);
+    return {stats.bytes, stats.microseconds,
+            ExpertCpuPhases{.quantize = stats.quantize, .gate_up = stats.gate_up,
+                            .middle = stats.middle, .down = stats.down},
+            stats.jobs, stats.widest};
 }
 
 } // namespace ninfer::models::deepseek_v41

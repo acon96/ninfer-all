@@ -19,6 +19,7 @@
 #include <iterator>
 #include <memory>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -1012,6 +1013,43 @@ public:
     std::uint64_t bad = 0, calls = 0;
 };
 
+class WindowPairEcho final : public ExpertCpuProducts {
+public:
+    struct Tile {
+        int expert = -1;
+        std::vector<std::int32_t> pairs;
+        std::vector<std::byte> inputs;
+    };
+
+    bool supports(std::size_t) const override { return true; }
+    bool prompt_windowed() const override { return true; }
+    Done compute(const Work& work) override { return {work.ids.size() * 4, 0}; }
+    Done compute_window(const Work& work) override {
+        ++calls;
+        const std::size_t bytes = std::size_t(work.token_end - work.token_begin) * 6;
+        if (!work.tile_offsets.empty()) {
+            for (std::size_t i = 0; i < work.experts.size(); ++i) {
+                Tile tile;
+                tile.expert = work.experts[i];
+                const auto b = work.tile_offsets[i], e = work.tile_offsets[i + 1];
+                tile.pairs.assign(work.scatter.begin() + b, work.scatter.begin() + e);
+                tile.inputs.assign(work.inputs, work.inputs + bytes);
+                tiles.push_back(std::move(tile));
+            }
+        } else {
+            Tile tile;
+            tile.expert = work.experts[0];
+            tile.pairs.assign(work.scatter.begin(), work.scatter.end());
+            tile.inputs.assign(work.inputs, work.inputs + bytes);
+            tiles.push_back(std::move(tile));
+        }
+        std::memset(work.products, 0, work.scatter.size() * 4);
+        return {work.scatter.size() * 4, 0};
+    }
+    std::vector<Tile> tiles;
+    std::uint64_t calls = 0;
+};
+
 __global__ void partition(const std::int32_t* ids, const std::int32_t* cached, const std::int32_t* missing,
                           const std::int32_t* products, const std::int32_t* cpu, int pairs,
                           unsigned long long* failures, unsigned long long* cpu_pairs) {
@@ -1130,6 +1168,62 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
         (unsigned long long)echo.bad, (unsigned long long)stats.cpu_experts, computed,
         (unsigned long long)stats.hits, (unsigned long long)seeded_hits,
         (unsigned long long)stats.prefetched_layers, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// A prompt's inputs cross once in one full plane. The mock captures each expert tile's scatter and
+// the plane it receives, checking both the D2H layout and 33 tokens split as 16 + 16 + 1.
+int prompt_tile_layout(DeviceContext& device, const std::filesystem::path& path) {
+    constexpr int tokens = 33;
+    Fixture fixture(false, path);
+    WindowPairEcho echo;
+    ExpertDeliveryOptions options;
+    options.pair_capacity = kPairs;
+    options.top_k         = 1;
+    options.cache_bytes   = 0;
+    options.keep_free_bytes = 0;
+    options.banks         = 1;
+    options.lend_banks    = false;
+    options.copy_kernel   = false;
+    options.cpu.products  = &echo;
+    options.cpu.input_bytes = tokens * 6;
+    options.cpu.product_bytes = tokens * 4;
+    options.cpu.threads = 1;
+    options.cpu.prompt_top_k = 1;
+    options.cpu.prompt_row_bytes = 4;
+    options.cpu.prompt_input_stride = {2, 4};
+    options.cpu.prompt_over_tokens = 1;
+    options.cpu.prompt_share = 1.0;
+    ExpertDelivery delivery(device.rank(0), {}, std::move(fixture.layers), options);
+
+    std::vector<std::int32_t> routes(tokens, 0);
+    std::vector<std::byte> first(tokens * 2), second(tokens * 4);
+    for (int i = 0; i < tokens * 2; ++i) { first[std::size_t(i)] = std::byte(0x20 + i); }
+    for (int i = 0; i < tokens * 4; ++i) { second[std::size_t(i)] = std::byte(0x60 + i); }
+    DeviceBuffer ids(routes.size() * sizeof(std::int32_t)), first_dev(first.size()),
+        second_dev(second.size());
+    ids.copy_from_host(routes.data(), ids.bytes);
+    first_dev.copy_from_host(first.data(), first_dev.bytes);
+    second_dev.copy_from_host(second.data(), second_dev.bytes);
+    const ExpertDelivery::Input inputs[]{{first_dev.p, first_dev.bytes},
+                                         {second_dev.p, second_dev.bytes}};
+    (void)delivery.begin(0, static_cast<const std::int32_t*>(ids.p), tokens, device.stream,
+                         {inputs, 2});
+    delivery.await(device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+
+    bool ok = echo.calls == 1 && echo.tiles.size() == 3;
+    std::vector<std::byte> want = first;
+    want.insert(want.end(), second.begin(), second.end());
+    for (std::size_t i = 0; i < echo.tiles.size() && i < 3; ++i) {
+        const auto& tile = echo.tiles[i];
+        const std::size_t begin = i * 16, end = std::min<std::size_t>(tokens, begin + 16);
+        std::vector<std::int32_t> pairs(end - begin);
+        std::iota(pairs.begin(), pairs.end(), std::int32_t(begin));
+        ok = ok && tile.expert == 0 && tile.pairs == pairs && tile.inputs == want;
+    }
+    std::printf("prompt tiles: %zu in %llu call %s\n", echo.tiles.size(),
+                (unsigned long long)echo.calls, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -1931,6 +2025,7 @@ int main(int argc, char** argv) {
             for (const bool cpu : {false, true}) { failures += replay_failure(device, path, cpu); }
             failures += replay_failure(device, path, false, true);
         }
+        failures += prompt_tile_layout(device, path);
         // Last: it leaves allocator blocks behind, which admission_boundaries would count as free.
         failures += second_stage_reset(count, path);
         return failures ? 1 : 0;

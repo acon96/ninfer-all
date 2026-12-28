@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/expert_limits.h"
+
 // Host-resident GGUF routed experts computed on the CPU, from the same stored blocks the GPU reads:
 // Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M,
 // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4, Agention's trellis types and TernaryNet's
@@ -95,27 +97,33 @@ public:
     [[nodiscard]] int k() const noexcept { return k_; }
     [[nodiscard]] QType format() const noexcept { return format_; }
     [[nodiscard]] const std::int8_t* codes(int token) const noexcept {
-        return codes_.data() + std::size_t(token) * stride_;
+        return (codes_w ? codes_w : codes_.data()) + std::size_t(token) * stride_;
     }
     // One scale per 32 values: q8_1's d, rounded to binary16.
     [[nodiscard]] const float* scales(int token) const noexcept {
-        return scales_.data() + std::size_t(token) * groups_;
+        return (scales_w ? scales_w : scales_.data()) + std::size_t(token) * groups_;
     }
     // Per 32 values, the sum of their codes (Q2_0's offset term, Q2_K's minimum terms).
     [[nodiscard]] const std::int32_t* sums(int token) const noexcept {
-        return sums_.data() + std::size_t(token) * groups_;
+        return (sums_w ? sums_w : sums_.data()) + std::size_t(token) * groups_;
     }
     // Per 32 values, the sum of the first 16 values' codes (Q2_K's first half).
     [[nodiscard]] const std::int32_t* first_sums(int token) const noexcept {
-        return first_sums_.data() + std::size_t(token) * groups_;
+        return (first_sums_w ? first_sums_w : first_sums_.data()) + std::size_t(token) * groups_;
     }
     // Per 32 values, q8_1's s: their sum as a warp adds them, rounded to binary16 (the K-quants'
     // minimum term).
     [[nodiscard]] const float* value_sums(int token) const noexcept {
-        return value_sums_.data() + std::size_t(token) * groups_;
+        return (value_sums_w ? value_sums_w : value_sums_.data()) + std::size_t(token) * groups_;
     }
 
     [[nodiscard]] int groups() const noexcept { return groups_; }
+
+    // A view of tokens [token_begin, token_begin + count) over this activation's storage: its
+    // tokens() is count, its per-token accessors address the view's first token, and its capacity()
+    // stays the owner's. gguf_cpu_rows tiles a call wider than the width in force through these, so
+    // no caller has to cut one itself; the owner must outlive the view.
+    [[nodiscard]] GgufCpuActivation window(int token_begin, int count) const;
 
 private:
     void quantize_group(int token, int group, const float* values);
@@ -125,7 +133,19 @@ private:
     std::vector<std::int8_t> codes_;
     std::vector<float> scales_, value_sums_;
     std::vector<std::int32_t> sums_, first_sums_;
+    // Window mode (window()): non-null bases over another activation's storage, already offset to
+    // the view's first token.
+    const std::int8_t* codes_w = nullptr;
+    const float *scales_w = nullptr, *value_sums_w = nullptr;
+    const std::int32_t *sums_w = nullptr, *first_sums_w = nullptr;
 };
+
+// Tokens one weight pass of the vector rows serves. gguf_cpu_rows tiles a call holding more
+// tokens into blocks of this, so no caller issues several products itself; the scalar rows, kept
+// as the reference, take any count at an order of magnitude slower a token. Prompt offload uses
+// the same boundary when it makes its expert-pair jobs.
+inline constexpr int kGgufCpuVectorTokens = kCpuExpertTileTokens;
+
 
 // y[t * y_stride + r] = row r . x[t] for rows [row_begin, row_end) and every prepared token.
 void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,

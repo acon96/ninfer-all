@@ -1766,6 +1766,8 @@ void add_fixed(unsigned long long* sums, const void* products, const std::int32_
     check_launch("add_fixed");
 }
 
+
+
 void softcap(const float* x, std::int64_t n, float cap, __nv_bfloat16* out, cudaStream_t stream) {
     if (n <= 0) { return; }
     ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, softcap_kernel, x, n, cap, out);

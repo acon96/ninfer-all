@@ -1,6 +1,8 @@
 #pragma once
 #include "models/direction.h"
 
+#include <ninfer/engine_options.h>
+
 // The forward pass of DeepSeek-V4.1-Flash over a loaded Model. Each sequence owns, per block, a
 // ring of its last window of attention latents (and a round's drafts), and per kv source block
 // the compressed latents and the indexer's keys of every compressed position, with the ratio-2
@@ -125,6 +127,8 @@ struct ExecutorOptions {
     // bus times. CPU threads: 0 for one per physical core.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads = 0;
+    // --expert-prefill-cpu-share (core/expert_delivery.h).
+    PromptCpuOptions prompt_cpu;
     // Host or disk experts: the route bias toward the experts the device holds of decode and
     // verification calls, with `prompts` also of prompt chunks (HybridExpertOptions::route_bias).
     float expert_route_bias        = 0.0F;
@@ -333,9 +337,12 @@ public:
     // (resumable() false); one whose rows a later call needs but an earlier call skipped throws
     // std::logic_error. `next`, when the caller knows it, is the sequence's next prompt call
     // (ExecutorOptions::engram_read_ahead).
+    // `prompt_tokens` is the uncached prompt's total size before slicing (0: this call alone).
+    // It keeps a long prompt's short tail out of prompt CPU sharing.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
-                 std::uint32_t state_at = 0, NextPromptCall next = {});
+                 std::uint32_t state_at = 0, NextPromptCall next = {},
+                 std::uint32_t prompt_tokens = 0);
     // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
     // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
     // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
@@ -348,7 +355,8 @@ public:
     // latents, compressed rows, index selection and attention each piece's own sequence. A row's
     // arithmetic follows the call's width, as in a decode step of several sequences. Leaves one
     // logit column per piece that wants it, in piece order.
-    void forward_pieces(std::span<const PromptPiece> pieces);
+    // `prompt_tokens` sums the participating prompts' uncached extents before slicing.
+    void forward_pieces(std::span<const PromptPiece> pieces, std::uint32_t prompt_tokens = 0);
     // Whether a prompt call of `tokens` at the sequence's next positions (with its last row's
     // logits, before the kept state at `state_at`, as in PromptPiece) runs every row through the
     // decoder blocks: always without a prefill tail, and under one where the tail's rows reach the
@@ -380,7 +388,8 @@ public:
     // them. The sequence ends at the prompt's end.
     void forward_prompt_branches(std::uint32_t sequence, std::span<const std::int32_t> prompt,
                                  std::span<const std::int32_t> tokens,
-                                 std::span<const std::uint32_t> lengths);
+                                 std::span<const std::uint32_t> lengths,
+                                 std::uint32_t prompt_tokens = 0);
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     // With loop_single_rows, `single` flags the rows (one flag each; empty: none) that take one
     // pass of a looped core as the base model runs it: no LoopCD-Hidden, no low-rank update and no

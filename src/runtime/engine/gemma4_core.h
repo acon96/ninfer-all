@@ -60,7 +60,7 @@ struct Gemma4Instance {
     double forward_units(std::uint32_t slot, const models::qwen3_5::PreparedPromptData& prompt,
                          std::uint32_t begin, std::span<const TokenId> chunk,
                          std::uint32_t logit_rows, std::uint32_t state_at,
-                         const models::qwen3_5::VisionEmbeddings& kept);
+                         const models::qwen3_5::VisionEmbeddings& kept, std::uint32_t prompt_tokens);
 
     [[nodiscard]] std::optional<VisionWorkspaceMemorySummary>
     vision_memory(const models::gemma4::ExecutorMemory& memory) const;

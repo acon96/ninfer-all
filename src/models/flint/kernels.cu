@@ -1308,6 +1308,8 @@ void unscale_columns(float* h, int h_rows, int columns, const float* scale, cuda
     check_launch("unscale_columns");
 }
 
+
+
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream) {
     if (n <= 0) { return; }

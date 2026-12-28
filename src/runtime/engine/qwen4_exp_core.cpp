@@ -284,6 +284,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const artifact::Reader reader(options.artifact_path, overlays, weight_source(options));
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
+    if (text.latent_moe.has_value() &&
+        (options.hybrid_experts.prefill_cpu_share || options.hybrid_experts.prefill_cpu_balance)) {
+        throw std::invalid_argument(
+            "prompt CPU sharing does not support latent MoE experts");
+    }
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
     if (options.prefill_stall_budget_ms != 0) {
@@ -309,6 +314,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                          options.hybrid_experts.mapped_misses ||
                          options.hybrid_experts.tail_skip_rank != 0 ||
                          options.hybrid_experts.prefill_buffers != 0 ||
+                         options.hybrid_experts.prefill_cpu_share ||
+                         options.hybrid_experts.prefill_cpu_balance ||
                          options.hybrid_experts.adaptive_cache ||
                          options.hybrid_experts.route_bias != 0 ||
                          !options.hybrid_experts.routing_profile.empty() ||
@@ -657,6 +664,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // The controller of --adaptive-mtp picks each round's steps once the host has the run.
     executor.follow_drafts            = speculative.mtp_policy != MtpDraftPolicy::Adaptive;
     executor.hybrid_experts = options.hybrid_experts;
+    executor.diagnostic     = options.diagnostic_observer;
     if (options.hybrid_experts.token_alpha) {
         executor.normalization_top = static_cast<std::int32_t>(text.num_experts_per_tok);
     }
@@ -1086,6 +1094,16 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: the CPU computes missing experts (%s; %s)", family.c_str(),
                            cpu.c_str(), share.c_str());
+    }
+    if (options.hybrid_experts.prefill_cpu_share || options.hybrid_experts.prefill_cpu_balance) {
+        const std::string share =
+            options.hybrid_experts.prefill_cpu_balance
+                ? std::string("auto, split by measured CPU and bus times")
+                : std::to_string(*options.hybrid_experts.prefill_cpu_share) + " of them";
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: the CPU computes a share of single-chunk prompts' missing "
+                           "experts (%s); the prompt's last bits may differ from a share-off run",
+                           family.c_str(), share.c_str());
     }
     if (drafts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1933,6 +1951,8 @@ struct Qwen4ExpCore::Impl {
                                            .miss_service_ns      = cache.miss_service_ns,
                                            .miss_read_bytes      = cache.miss_read_bytes,
                                            .miss_read_ns         = cache.miss_read_ns,
+                                           .prompt_d2h_bytes     = cache.prompt_d2h_bytes,
+                                           .prompt_h2d_bytes     = cache.prompt_h2d_bytes,
                                            .cache_read_bytes     = cache.cache_read_bytes,
                                            .cache_grown_bytes    = cache.cache_grown_bytes,
                                            .cache_released_bytes = cache.cache_released_bytes};
@@ -3346,7 +3366,7 @@ struct Qwen4ExpCore::Impl {
             {
                 const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
                 executor.forward(r.slot, prompt.subspan(r.prefilled, n), n, next, {},
-                                 r.prefilled + n);
+                                 r.prefilled + n, prompt_n - r.reused);
                 NINFER_CUDA_STAGE("prefill");
             }
             score_prompt(r, n);
@@ -3369,7 +3389,8 @@ struct Qwen4ExpCore::Impl {
         {
             const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
             executor.forward(r.slot, prompt.subspan(r.prefilled, n),
-                             r.prefilled + n < prompt_n ? 0 : 1, next, cut, state_at);
+                             r.prefilled + n < prompt_n ? 0 : 1, next, cut, state_at,
+                             prompt_n - r.reused);
             NINFER_CUDA_STAGE("prefill");
         }
         end_prefill(request, n, 0, 1, step.cut);
@@ -3482,7 +3503,10 @@ struct Qwen4ExpCore::Impl {
             return total;
         }
         std::vector<models::qwen4_exp::PromptPiece> pieces;
+        std::uint32_t prompt_tokens = 0;
         for (const Packed& p : packed) {
+            prompt_tokens += static_cast<std::uint32_t>(p.request->prompt_tokens.size() -
+                                                        p.request->reused);
             pieces.push_back(
                 {.sequence = p.request->slot,
                  .tokens   = std::span<const TokenId>(p.request->prompt_tokens)
@@ -3503,7 +3527,7 @@ struct Qwen4ExpCore::Impl {
                 shares.push_back({p.request.get(), p.request->prefilled, p.tokens});
             }
             const SpanSharesScope scope(span_shares, std::move(shares));
-            executor.forward_pieces(pieces, next);
+            executor.forward_pieces(pieces, next, prompt_tokens);
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             for (std::size_t i = 1; i < packed.size(); ++i) { fail(packed[i].request, error); }
@@ -3560,7 +3584,8 @@ struct Qwen4ExpCore::Impl {
         const std::uint32_t n = prompt_step(r, false).tokens;
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
         // Only the branch's last step leaves logits, which its first token reads.
-        executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0 : 1);
+        executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0 : 1, {}, {},
+                         0, static_cast<std::uint32_t>(branch.tokens.size()));
         NINFER_CUDA_STAGE("prefill");
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
@@ -3639,7 +3664,8 @@ struct Qwen4ExpCore::Impl {
         const auto chunk    = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
         std::vector<TokenId> tokens(chunk.begin(), chunk.end());
         const std::vector<std::uint32_t> lengths = pack_branches(r, 0, tokens);
-        executor.forward_prompt_branches(r.slot, n, slot.snapshot, tokens, lengths);
+        executor.forward_prompt_branches(r.slot, n, slot.snapshot, tokens, lengths,
+                                         prompt_n - r.reused);
         r.prefilled = prompt_n;
         count_prefill(r, r.prefilled - r.reused, Clock::now());
         slot.fed.assign(r.prompt_tokens.begin(), r.prompt_tokens.end());

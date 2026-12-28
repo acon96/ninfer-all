@@ -3,12 +3,14 @@
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/expert_split.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
 #include "core/host_copy.h"
 #include "core/image_blocks.h"
 #include "core/pdl_scope.h"
 #include "core/pinned_memory.h"
+#include "core/prompt_fixed_merge.h"
 #include "core/prompt_span.h"
 #include "core/qtype.h"
 #include "core/tensor_parallel.h"
@@ -234,6 +236,7 @@ struct Executor::Impl {
     // The blocks run a prompt chunk (forward), not a decode or verification pass, whose routers
     // take the route bias (ExecutorOptions::expert_route_bias).
     bool prompt_pass = false;
+    std::uint32_t prefill_tokens = 0; // uncached prompt extent, before the engine slices it
     // Block-by-block prompt spans (forward_span): with host or disk experts, every chunk of a span
     // passes a block before any passes the next, so the block's missing experts cross the bus once
     // for the span instead of once a chunk. span_capacity: the most tokens the staging takes for
@@ -937,15 +940,28 @@ struct Executor::Impl {
             computes = computes || CpuExperts::computes(cpu_layers.back(), hidden,
                                                         int(config.moe_intermediate_size));
         }
-        if (computes && dma_share < 1) {
+        const bool prompt_share_on =
+            options.prompt_cpu.share || options.prompt_cpu.balance;
+        if (computes && (dma_share < 1 || prompt_share_on)) {
             cpu_experts = std::make_unique<CpuExperts>(std::move(cpu_layers), hidden,
                 int(config.moe_intermediate_size), int(config.top_k_experts));
             transport.cpu.products      = cpu_experts.get();
             transport.cpu.input_bytes   = cpu_experts->input_bytes();
+            // A prompt call's compacted products: the share's rows of a whole chunk, capped.
             transport.cpu.product_bytes = cpu_experts->product_bytes();
             transport.cpu.share         = 1.0 - double(dma_share);
             transport.cpu.balance       = !options.expert_dma_share;
             transport.cpu.threads       = options.expert_cpu_threads;
+            if (prompt_share_on) {
+                set_prompt_window(
+                    transport.cpu, options.prompt_cpu, hidden, int(config.top_k_experts),
+                    std::uint32_t(hidden * 8),
+                    {std::uint32_t(hidden * 2), std::uint32_t(config.top_k_experts * 4)},
+                    std::uint32_t(CpuExperts::kMaxTokens),
+                    std::min<std::size_t>(std::size_t(options.prefill_chunk) *
+                                              config.top_k_experts * hidden * 8,
+                                          128ULL << 20));
+            }
         }
         for (const auto& source : sources) { delivered_experts += source.experts.size(); }
         transport.residents = expert_residents(model.storage_stats().device_bytes(0));
@@ -2241,8 +2257,16 @@ struct Executor::Impl {
             }
         }
         // A decode or verification call may leave misses to the CPU, which reads the quantized
-        // activation and the route weights.
+        // activation and the route weights. A prompt-width call (more tokens than the CPU's
+        // whole-call products serve) may instead leave a share to the CPU's token windows: the
+        // call's BF16 rows and route weights cross the bus window by window, and the GPU's
+        // stage runs the call's ids with the CPU's pairs left out (Call::run_ids).
         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
+        const bool prompt_cpu =
+            cpu_experts && delivery != nullptr && p.delivery_layer >= 0 &&
+            cpu_experts->supports(std::size_t(p.delivery_layer)) && !vector &&
+            prefill_tokens <= options.prefill_chunk &&
+            t > CpuExperts::kMaxTokens && (options.prompt_cpu.share || options.prompt_cpu.balance);
         if (own != nullptr) { gguf::quantize_vector_activation(x, hidden, t, nullptr, own, stream); }
         if (model.expert_parallel()) {
             experts_parallel(p, x, act, ids, weights, t, combine, shared);
@@ -2251,10 +2275,20 @@ struct Executor::Impl {
         std::optional<ExpertDelivery::Call> call;
         if (delivery) {
             const std::array<ExpertDelivery::Input, 2> inputs{
-                ExpertDelivery::Input{act, cpu ? cpu_experts->activation_bytes(t) : 0},
-                ExpertDelivery::Input{weights, cpu ? cpu_experts->weight_bytes(t) : 0}};
+                ExpertDelivery::Input{cpu || prompt_cpu
+                                          ? static_cast<const void*>(prompt_cpu
+                                                                         ? static_cast<const void*>(x)
+                                                                         : act)
+                                          : nullptr,
+                                      cpu   ? cpu_experts->activation_bytes(t)
+                                      : prompt_cpu ? std::size_t(t) * hidden * 2 + std::size_t(t) *
+                                                                              config.top_k_experts * 4
+                                                   : 0},
+                ExpertDelivery::Input{weights,
+                                      (cpu || prompt_cpu) ? cpu_experts->weight_bytes(t) : 0}};
             call = delivery->begin(std::size_t(p.delivery_layer), ids, std::uint32_t(pairs), stream,
-                                   cpu ? std::span<const ExpertDelivery::Input>(inputs)
+                                   (cpu || prompt_cpu)
+                                       ? std::span<const ExpertDelivery::Input>(inputs)
                                        : std::span<const ExpertDelivery::Input>());
         }
         const auto* tables = delivery ? delivery->tables(std::size_t(p.delivery_layer))
@@ -2354,10 +2388,23 @@ struct Executor::Impl {
             return;
         }
         arrive();
-        combine.moe_rows    = expert_rows(p, 0, tables, down, routing, max_active, x, pairs, middle,
-                                          weights, {ids, p.expert_scales}, *workspace, stream);
-        combine.moe_weights = weights;
-        combine.top_k       = k;
+        // The CPU's pairs left out of the GPU's routing: its products run the call's ids with them
+        // removed (Call::run_ids), so their experts cross no bus twice.
+        const gguf::MoeRouting stage =
+            prompt_cpu ? gguf::moe_sort_routes(call->run_ids, pairs, e, routing_space, stream)
+                       : routing;
+        combine.moe_rows = expert_rows(p, 0, tables, down, stage, max_active, x, pairs, middle,
+                                       weights, {ids, p.expert_scales}, *workspace, stream);
+        if (prompt_cpu) {
+            // The GPU's pairs' rows and the CPU's compacted window products meet in the same exact
+            // fixed-point sums, as a vector call's two stages' do.
+            combine.moe_fixed = prompt_fixed_merge(*workspace, combine.moe_rows, weights,
+                                                   call->run_ids, call->products, call->scatter,
+                                                   call->scatter_rows, pairs, k, hidden, stream);
+        } else {
+            combine.moe_weights = weights;
+            combine.top_k       = k;
+        }
     }
 
     // The head of `rows` final-normed rows x into logits_bf16 columns [first, first + rows).
@@ -3738,19 +3785,28 @@ std::string Executor::expert_cpu_description() const {
 }
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows, std::uint32_t state_at) {
+                       std::uint32_t logit_rows, std::uint32_t state_at, std::uint32_t prompt_tokens) {
+    impl_->prefill_tokens = std::max(prompt_tokens, static_cast<std::uint32_t>(tokens.size()));
     impl_->forward(sequence, tokens, logit_rows, {}, 0, state_at);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                                 std::span<const std::uint32_t> lengths) {
+    impl_->prefill_tokens = static_cast<std::uint32_t>(tokens.size());
     impl_->forward(sequence, tokens, static_cast<std::uint32_t>(lengths.size()), lengths);
 }
 
-void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
+void Executor::forward_pieces(std::span<const PromptPiece> pieces, std::uint32_t prompt_tokens) {
+    const auto call_tokens = std::accumulate(
+        pieces.begin(), pieces.end(), std::size_t{0},
+        [](std::size_t n, const PromptPiece& piece) { return n + piece.tokens.size(); });
+    impl_->prefill_tokens = std::max(prompt_tokens, static_cast<std::uint32_t>(call_tokens));
+    impl_->forward_pieces(pieces);
+}
 
 void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                      std::size_t first_row, const LogitRows& take) {
+    impl_->prefill_tokens = static_cast<std::uint32_t>(tokens.size());
     impl_->score(sequence, tokens, first_row, take);
 }
 
@@ -3761,7 +3817,10 @@ std::uint32_t Executor::prompt_step() const noexcept {
 void Executor::forward_prompt_branches(std::uint32_t sequence,
                                        std::span<const std::int32_t> prompt,
                                        std::span<const std::int32_t> tokens,
-                                       std::span<const std::uint32_t> lengths) {
+                                       std::span<const std::uint32_t> lengths,
+                                       std::uint32_t prompt_tokens) {
+    impl_->prefill_tokens = std::max(
+        prompt_tokens, static_cast<std::uint32_t>(prompt.size() + tokens.size()));
     std::vector<std::int32_t> chunk(prompt.begin(), prompt.end());
     chunk.insert(chunk.end(), tokens.begin(), tokens.end());
     impl_->forward(sequence, chunk, static_cast<std::uint32_t>(lengths.size()), lengths,

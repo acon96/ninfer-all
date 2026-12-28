@@ -1,6 +1,8 @@
 #pragma once
 #include "models/direction.h"
 
+#include <ninfer/engine_options.h>
+
 // The forward pass of Inkling 2 over a loaded Model: 48 visits of its 24 stored layers (the
 // prelude, the looped core three times, the coda), each visit with its own keys and values (with
 // ExecutorOptions::loop_kv, the core's earlier passes share the last pass's) and its own
@@ -140,6 +142,8 @@ struct ExecutorOptions {
     // bus times. CPU threads: 0 for one per physical core.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads = 0;
+    // --expert-prefill-cpu-share (core/expert_delivery.h).
+    PromptCpuOptions prompt_cpu;
     // Host or disk experts: the route bias toward the experts the device holds of decode and
     // verification calls, with `prompts` also of prompt chunks (HybridExpertOptions::route_bias).
     float expert_route_bias         = 0.0F;
@@ -268,9 +272,11 @@ public:
     // image rows in place of their tokens' embeddings. A call of more than prefill_chunk tokens (a
     // span) carries no images, its logit rows lie in its last chunk, and each of its chunks
     // computes the bits it would alone.
+    // `prompt_tokens` is the uncached prompt's total size before slicing (0: this call alone).
+    // It keeps a long prompt's short tail out of prompt CPU sharing.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
-                 std::uint32_t state_at = 0);
+                 std::uint32_t state_at = 0, std::uint32_t prompt_tokens = 0);
     // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
     // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
     // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
@@ -286,14 +292,16 @@ public:
     // A prompt's last chunk and the first branches of a read in one pass (Flint's contract).
     void forward_prompt_branches(std::uint32_t sequence, std::span<const std::int32_t> prompt,
                                  std::span<const std::int32_t> tokens,
-                                 std::span<const std::uint32_t> lengths);
+                                 std::span<const std::uint32_t> lengths,
+                                 std::uint32_t prompt_tokens = 0);
     // Text prompt tokens of several sequences (distinct, at most prefill_chunk tokens in all) in
     // one pass, each piece at its sequence's next positions as forward() runs it: the products,
     // depth mixes, controllers, routers and experts take every piece's rows in one call, the
     // convolutions, keys, values and attention each piece's own sequence. A row's arithmetic
     // follows the call's width, as in a decode step of several sequences. Leaves one logit column
     // per piece that wants it, in piece order.
-    void forward_pieces(std::span<const PromptPiece> pieces);
+    // `prompt_tokens` sums the participating prompts' uncached extents before slicing.
+    void forward_pieces(std::span<const PromptPiece> pieces, std::uint32_t prompt_tokens = 0);
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().

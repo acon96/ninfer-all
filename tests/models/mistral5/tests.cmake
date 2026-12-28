@@ -71,3 +71,8 @@ set_tests_properties(ninfer_mistral5_pp2_concurrency_real_test PROPERTIES
 add_test(NAME ninfer_mistral5_pp2_concurrency_host_test
   COMMAND ninfer_mistral5_pp2_concurrency_real_test --self-test)
 set_tests_properties(ninfer_mistral5_pp2_concurrency_host_test PROPERTIES TIMEOUT 30)
+
+# The CPU experts' prompt-width window products: CPU-only, against the whole-call products.
+ninfer_add_test(ninfer_mistral5_cpu_experts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_experts.cpp"
+  LIBRARIES ninfer_model_runtime)
