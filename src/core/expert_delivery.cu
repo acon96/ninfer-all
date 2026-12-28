@@ -1132,7 +1132,7 @@ struct ExpertDelivery::Impl {
 
     template <typename Function> void each_storage(Function&& function) {
         for (Storage* storage : {&cache, &cached_ids, &missing_ids, &lists, &products, &cpu_flag,
-                                 &lent_ranges}) {
+                                 &lent_ranges, &run_ids_dev, &win_scatter, &win_rows}) {
             if (storage->bytes) { function(*storage); }
         }
         for (auto& bank : banks) { function(bank); }
@@ -2592,11 +2592,18 @@ struct ExpertDelivery::Impl {
     // read is staged. A prompt-width call takes the window path instead of the whole-call one.
     void issue_with_cpu(std::size_t li, const std::vector<std::int32_t>& cpu, std::uint32_t pairs,
                         const std::uint32_t* needed, ExpertDeliveryStats& delta,
-                        const std::function<void()>& issue, bool prompt_call = false) {
+                        const std::function<void()>& issue, bool cpu_operands,
+                        bool prompt_call = false) {
         const auto upload = [&](void* target, const void* source, std::size_t bytes) {
             transfer(copies, target, source, bytes, cudaMemcpyHostToDevice);
         };
         if (cpu.empty()) {
+            // Even when the CPU takes 0 experts (e.g. during prompt-balance warmup or all-hit
+            // calls), callers of wide/prompt calls unconditionally read Call::run_ids, so it must
+            // hold this call's ids rather than stale data or zeros from an earlier call.
+            if (cpu_operands && run_ids_dev.p) {
+                upload(run_ids_dev.p, host_ids->data(), std::size_t(pairs) * 4);
+            }
             issue();
             set_cpu_flag(0, upload);
             return;
@@ -2872,7 +2879,7 @@ struct ExpertDelivery::Impl {
         handshake->phase("serving: reading the misses, issuing their copies, the CPU share");
         share_read_us = -1;
         if (layer.cpu && host_flag) {
-            issue_with_cpu(li, cpu, request.width, needed, delta, issue, prompt_call);
+            issue_with_cpu(li, cpu, request.width, needed, delta, issue, cpu_operands, prompt_call);
         } else {
             issue();
         }
