@@ -3,6 +3,7 @@
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/expert_split.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
 #include "core/host_copy.h"
@@ -1844,7 +1845,9 @@ struct Executor::Impl {
             scales.push_back(std::move(s));
         }
         // A model with BF16 matrices has no q8_1 decode calls for the CPU to read.
-        if (computes && dma_share < 1 && !bf16_rows) {
+        const bool prompt_share_on =
+            options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance;
+        if (computes && (dma_share < 1 || prompt_share_on) && !bf16_rows) {
             cpu_experts = std::make_unique<CpuExperts>(
                 std::move(cpu_layers), std::move(scales), hidden, int(config.moe_intermediate_size),
                 int(config.top_k_experts), config.gate_cap, config.up_cap);
@@ -1854,6 +1857,23 @@ struct Executor::Impl {
             transport.cpu.share         = 1.0 - double(dma_share);
             transport.cpu.balance       = !options.expert_dma_share;
             transport.cpu.threads       = options.expert_cpu_threads;
+            if (prompt_share_on) {
+                // A prompt call's compacted products: the share's rows of a whole chunk, capped.
+                transport.cpu.product_bytes = std::max(
+                    transport.cpu.product_bytes,
+                    std::min<std::size_t>(std::size_t(options.prefill_chunk) *
+                                              std::size_t(config.top_k_experts) * hidden * 8,
+                                          128ULL << 20));
+                transport.cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
+                transport.cpu.prompt_top_k = config.top_k_experts;
+                transport.cpu.prompt_row_bytes = std::uint32_t(hidden * 8);
+                transport.cpu.prompt_input_stride = {
+                    std::uint32_t(hidden * 2), std::uint32_t(config.top_k_experts * 4)};
+                transport.cpu.prompt_over_tokens = std::uint32_t(CpuExperts::kMaxTokens);
+                transport.cpu.prompt_share   = options.expert_prefill_cpu_share;
+                transport.cpu.prompt_balance = options.expert_prefill_cpu_balance;
+                transport.cpu.diagnostic     = options.diagnostic;
+            }
         }
         for (const auto& source : sources) { delivered_experts += source.experts.size(); }
         transport.residents = expert_residents(model.storage_stats().device_bytes(0));
@@ -3892,13 +3912,31 @@ struct Executor::Impl {
         }
         if (!sorted) { routing = gguf::moe_sort_routes(ids, pairs, e, routing_space, stream); }
         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
+        // A prompt-width call (more tokens than the CPU's whole-call products serve) may instead
+        // leave a share to the CPU's token windows: the call's BF16 rows and route weights
+        // cross the bus window by window, and the GPU's stage runs the call's ids with the CPU's
+        // pairs left out (Call::run_ids). Only the GGUF matrix path takes it.
+        const bool prompt_cpu =
+            cpu_experts && !vector && t > CpuExperts::kMaxTokens && p.delivery_layer >= 0 &&
+            !p.bf16 && !p.mxfp8 && !p.tcq &&
+            (options.expert_prefill_cpu_share || options.expert_prefill_cpu_balance);
         std::optional<ExpertDelivery::Call> call;
         if (delivery) {
             const std::array<ExpertDelivery::Input, 2> inputs{
-                ExpertDelivery::Input{act, cpu ? cpu_experts->activation_bytes(t) : 0},
-                ExpertDelivery::Input{weights, cpu ? cpu_experts->weight_bytes(t) : 0}};
+                ExpertDelivery::Input{cpu || prompt_cpu
+                                          ? static_cast<const void*>(prompt_cpu
+                                                                         ? static_cast<const void*>(x)
+                                                                         : act)
+                                          : nullptr,
+                                      cpu   ? cpu_experts->activation_bytes(t)
+                                      : prompt_cpu ? std::size_t(t) * hidden * 2 + std::size_t(t) *
+                                                                              config.top_k_experts * 4
+                                                   : 0},
+                ExpertDelivery::Input{weights,
+                                      (cpu || prompt_cpu) ? cpu_experts->weight_bytes(t) : 0}};
             call = delivery->begin(std::size_t(p.delivery_layer), ids, std::uint32_t(pairs), stream,
-                                   cpu ? std::span<const ExpertDelivery::Input>(inputs)
+                                   (cpu || prompt_cpu)
+                                       ? std::span<const ExpertDelivery::Input>(inputs)
                                        : std::span<const ExpertDelivery::Input>());
         }
         const auto* tables = delivery ? delivery->tables(std::size_t(p.delivery_layer))
@@ -3971,22 +4009,40 @@ struct Executor::Impl {
             combine_rows(c, rows, ra);
             return;
         }
+        // The CPU's pairs left out of the GPU's routing: its products run the call's ids with
+        // them removed (Call::run_ids), so their experts cross no bus twice.
+        const gguf::MoeRouting stage =
+            prompt_cpu ? gguf::moe_sort_routes(call->run_ids, pairs, e, routing_space, stream)
+                       : routing;
         void* rows_act =
             workspace->alloc_bytes(ExpertMatrixScratch::activation_bytes(hidden, width, pairs)).data;
         gguf::quantize_moe_matrix_activation(
             gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), c.ffn_bf16,
-            routing, pairs, k, rows_act, stream);
-        gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true,
+            stage, pairs, k, rows_act, stream);
+        gguf::moe_matrix_product(p.gate_up_type, gate_up, stage, max_active, pairs, true,
                                  rows_act, gu, stream);
         void* act2 = rows_act;
-        situ_matrix(gu, pairs, pair_scale, p.down_type, routing, act2, stream);
+        situ_matrix(gu, pairs, pair_scale, p.down_type, stage, act2, stream);
         auto* rows = gu;
-        gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
+        gguf::moe_matrix_product(p.down_type, down, stage, max_active, pairs, true, act2, rows,
                                  stream);
-        ra.moe_rows    = rows;
-        ra.moe_weights = weights;
-        ra.top_k       = k;
-        combine_rows(c, rows, ra);
+        if (prompt_cpu) {
+            // The GPU's pairs' rows and the CPU's compacted window products meet in the same exact
+            // fixed-point sums, as a vector call's two stages' do.
+            auto* fixed = static_cast<unsigned long long*>(
+                workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
+            CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream));
+            kernels::add_weighted_rows(fixed, rows, weights, call->run_ids, pairs, k, hidden,
+                                       stream);
+            kernels::add_fixed_scatter(fixed, call->products, call->scatter, call->scatter_rows,
+                                       pairs, k, hidden, stream);
+            ra.fixed = fixed;
+        } else {
+            ra.moe_rows    = rows;
+            ra.moe_weights = weights;
+            ra.top_k       = k;
+            combine_rows(c, rows, ra);
+        }
     }
 
     // A prompt chunk's residual update reads each row's MoE output at four lags (the conv's taps
