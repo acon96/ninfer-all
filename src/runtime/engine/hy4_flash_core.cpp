@@ -156,6 +156,10 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                     "adaptive expert cache (Qwen3.8-Flash-Next options)");
     }
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
+    if (hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance) {
+        throw std::invalid_argument("--expert-prefill-cpu-share: Hy4-Flash's latent experts have no "
+                                    "prompt-width CPU path");
+    }
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads != 0 ||
          (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty())) {
