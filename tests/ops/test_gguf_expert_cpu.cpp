@@ -1037,13 +1037,13 @@ void check_silu(std::mt19937& rng) {
 
 } // namespace
 
-// The Engine used to split one matrix's tokens over several products when it took more tokens than
-// the vector rows cover in a weight pass (the width in force, `width`); gguf_cpu_rows now tiles such
-// a call into blocks of the width itself. A prompt's hot expert is cut into those blocks, while one
-// call of the same tokens runs the very vector rows per block. The products must not depend on
-// where the split falls, so every block's products equal the whole call's, and one whole call
-// equals the split ones.
-void check_blocked(QType format, int rows, int k, int tokens, int width, std::mt19937& rng) {
+// The engine splits one matrix's tokens over several products when it takes more tokens than the
+// shared 16-token vector-row boundary; gguf_cpu_rows tiles such a call into blocks of that width
+// itself. A prompt's hot expert is cut into those blocks, while one call of the same tokens runs
+// the very vector rows per block. The products must not depend on where the split falls, so every
+// block's products equal the whole call's, and one whole call equals the split ones.
+void check_blocked(QType format, int rows, int k, int tokens, std::mt19937& rng) {
+    constexpr int width = kGgufCpuVectorTokens;
     std::normal_distribution<float> normal(0.0F, 1.0F);
     const Matrix m = make(format, rows, k, rng);
     // The engine's staging appends zero bytes after a projection's rows, because a matrix kernel
@@ -1059,7 +1059,7 @@ void check_blocked(QType format, int rows, int k, int tokens, int width, std::mt
     GgufCpuActivation a(tokens, m.k);
     a.prepare_bf16(m.format, x.data(), m.k, tokens);
     gguf_cpu_rows(w, a, 0, m.rows, whole.data(), m.rows, GgufCpuBackend::Scalar);
-    // Blocks above the vector rows' width of 16 take the scalar rows, which give the same bits.
+    // The scalar whole-call reference and the vector rows' 16-token blocks must give the same bits.
     for (const auto backend : {GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
                                GgufCpuBackend::Avx512Vnni}) {
         if (!gguf_cpu_backend_available(backend)) { continue; }
@@ -1149,24 +1149,15 @@ int main() {
             require(gguf_cpu_supported(format), "a K-quant is not supported");
         }
         // A prompt's hot expert takes more tokens than the vector rows cover in one weight pass, so
-        // the CPU share cuts it into blocks of the width in force. Every width gets the token counts
-        // above it: at or below it, one call runs the very vector rows the blocks run, and the
-        // comparison would prove nothing. Formats are listed only at the widths their rows are
-        // bit-identical to the scalar reference at: Q3_K's are not above 16 tokens on the host this
-        // was written on (its products differ for 33 and more tokens), which is why the width in
-        // force stays 16 until each format is qualified (work plan H5).
-        for (const int width : {16, 32, 64}) {
-            for (const int tokens : {17, 33, 65}) {
-                if (tokens <= width) { continue; }
-                check_blocked(QType::GGUF_Q5_K, 640, 2560, tokens, width, rng);
-                check_blocked(QType::GGUF_Q8_0, 640, 2560, tokens, width, rng);
-                check_blocked(QType::GGUF_Q8_0, 2560, 640, tokens, width, rng);
-                check_blocked(QType::GGUF_IQ4_NL, 2560, 640, tokens, width, rng);
-            }
-        }
-        for (const int tokens : {17, 33}) {
-            check_blocked(QType::GGUF_Q3_K, 640, 2560, tokens, 16, rng);
-            check_blocked(QType::GGUF_Q3_K, 2560, 640, tokens, 16, rng);
+        // the CPU share cuts it into blocks of the shared 16-token boundary. Include a third tile
+        // (65 tokens) as well as the first overflow, and check Q3_K at that qualified boundary.
+        for (const int tokens : {17, 33, 65}) {
+            check_blocked(QType::GGUF_Q5_K, 640, 2560, tokens, rng);
+            check_blocked(QType::GGUF_Q8_0, 640, 2560, tokens, rng);
+            check_blocked(QType::GGUF_Q8_0, 2560, 640, tokens, rng);
+            check_blocked(QType::GGUF_IQ4_NL, 2560, 640, tokens, rng);
+            check_blocked(QType::GGUF_Q3_K, 640, 2560, tokens, rng);
+            check_blocked(QType::GGUF_Q3_K, 2560, 640, tokens, rng);
         }
         // The i-quants hold the gate and up projections (k = 2560, ten 256-value blocks).
         for (const QType format : {QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S,

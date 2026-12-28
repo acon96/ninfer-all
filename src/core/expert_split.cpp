@@ -71,14 +71,10 @@ std::size_t ExpertSplit::cpu_count(std::span<const int> pairs, double megabytes,
 std::size_t ExpertSplit::cpu_count_prompt(std::span<const int> pairs, double megabytes,
                                           std::uint32_t tokens, int input_width,
                                           std::uint32_t product_row_bytes,
-                                          std::size_t gpu_least,
-                                          std::span<const double> d2h_megabytes) {
+                                          std::size_t gpu_least) {
     constexpr std::uint32_t kProbe = 8;
     constexpr double kCpuMargin   = 2.0; // T_CPU may not exceed T_GPU by more than this
     const std::size_t n = pairs.size();
-    if (!d2h_megabytes.empty() && d2h_megabytes.size() != n + 1) {
-        throw std::invalid_argument("expert split: D2H megabytes need a value for each suffix");
-    }
     if (n <= gpu_least) { return 0; }
     std::vector<double> work(n + 1, 0.0);  // the CPU's work on experts [g, n)
     std::vector<int> call_pairs(n + 1, 0); // their pairs in the call
@@ -86,9 +82,8 @@ std::size_t ExpertSplit::cpu_count_prompt(std::span<const int> pairs, double meg
         work[i]       = work[i + 1] + cpu_work(megabytes, pairs[i]);
         call_pairs[i] = call_pairs[i + 1] + pairs[i];
     }
-    // The call's D2H activations (the busy windows' planes, or the whole input plane without a
-    // suffix table) and the CPU's products' H2D at full share, megabytes: the product traffic
-    // scales with the candidate's pairs.
+    // The whole call's input plane crosses once. The CPU's products' H2D scales with the
+    // candidate's pairs; expert-major job grouping changes weight reads, not this traffic.
     const double full_d2h = double(tokens) * double(input_width) * 2 / 1e6;
     std::size_t gpu       = n;
     double soonest        = copy_.at(double(n) * megabytes);
@@ -97,8 +92,7 @@ std::size_t ExpertSplit::cpu_count_prompt(std::span<const int> pairs, double meg
     bool any_paid = false;
     for (std::size_t g = n; g-- > gpu_least;) {
         const std::size_t cpu  = n - g;
-        const double d2h       = d2h_megabytes.empty() ? full_d2h : d2h_megabytes[g];
-        const double traffic   = d2h + double(call_pairs[g]) * double(product_row_bytes) / 1e6;
+        const double traffic   = full_d2h + double(call_pairs[g]) * double(product_row_bytes) / 1e6;
         // The byte ceiling: the CPU's experts must save at least the traffic they add.
         if (double(cpu) * megabytes * 1e6 < traffic * 1e6) { continue; }
         any_paid = true;
@@ -126,38 +120,48 @@ std::uint32_t ExpertSplit::prompt_pair_rows(std::uint64_t product_bytes, std::ui
     return row_bytes == 0 ? 0 : std::uint32_t(product_bytes / row_bytes);
 }
 
-std::vector<double> ExpertSplit::prompt_d2h_suffix(
-    std::span<const std::uint32_t> offsets, std::span<const std::int32_t> tokens_of_experts,
-    std::uint32_t tokens, std::uint32_t window, int hidden) {
-    if (offsets.empty() || offsets.back() != tokens_of_experts.size() || tokens == 0 ||
-        window == 0 || hidden <= 0) {
-        throw std::invalid_argument("expert split: invalid prompt window D2H input");
+std::vector<ExpertSplit::PromptCpuTile> ExpertSplit::prompt_cpu_tiles(
+    std::span<const std::int32_t> ids, std::uint32_t tokens, int top_k,
+    std::span<const std::int32_t> experts) {
+    if (top_k <= 0 || ids.size() != std::size_t(tokens) * std::size_t(top_k)) {
+        throw std::invalid_argument("expert split: prompt pairs are not whole tokens");
     }
-    for (std::size_t i = 1; i < offsets.size(); ++i) {
-        if (offsets[i] < offsets[i - 1]) {
-            throw std::invalid_argument("expert split: unsorted prompt D2H offsets");
+    if (tokens == 0) { return {}; }
+    std::int32_t largest = -1;
+    for (const auto e : ids) { largest = std::max(largest, e); }
+    std::vector<std::vector<std::int32_t>> by_expert(std::size_t(largest + 1));
+    for (std::size_t p = 0; p < ids.size(); ++p) {
+        if (ids[p] >= 0) { by_expert[std::size_t(ids[p])].push_back(std::int32_t(p)); }
+    }
+    std::vector<std::uint8_t> seen(by_expert.size(), 0);
+    std::vector<PromptCpuTile> tiles;
+    for (const auto expert : experts) {
+        if (expert < 0 || std::size_t(expert) >= by_expert.size() ||
+            seen[std::size_t(expert)] != 0) {
+            throw std::invalid_argument("expert split: invalid or duplicate prompt expert");
         }
-    }
-    const std::size_t n       = offsets.size() - 1;
-    const std::uint32_t count = (tokens + window - 1) / window;
-    std::vector<std::uint8_t> busy(std::size_t(count), 0);
-    std::vector<double> d2h(n + 1, 0.0);
-    double transferred = 0.0;
-    for (std::size_t i = n; i-- > 0;) {
-        for (std::uint32_t at = offsets[i]; at < offsets[i + 1]; ++at) {
-            const std::int32_t token = tokens_of_experts[std::size_t(at)];
-            if (token < 0 || std::uint32_t(token) >= tokens) {
-                throw std::invalid_argument("expert split: prompt D2H token outside the call");
+        seen[std::size_t(expert)] = 1;
+        const auto& pairs = by_expert[std::size_t(expert)];
+        PromptCpuTile tile;
+        tile.expert = expert;
+        int previous_token = -1, tile_tokens = 0;
+        for (const auto p : pairs) {
+            const int token = int(p) / top_k;
+            if (token != previous_token) {
+                if (tile_tokens == kCpuExpertTileTokens) {
+                    tiles.push_back(std::move(tile));
+                    tile = PromptCpuTile{};
+                    tile.expert = expert;
+                    tile_tokens = 0;
+                }
+                ++tile_tokens;
+                previous_token = token;
             }
-            const std::uint32_t w = std::uint32_t(token) / window;
-            if (busy[std::size_t(w)] != 0) { continue; }
-            busy[std::size_t(w)] = 1;
-            const std::uint32_t w1 = std::min(tokens, (w + 1) * window);
-            transferred += double(w1 - w * window) * double(hidden) * 2 / 1e6;
+            tile.pairs.push_back(p);
         }
-        d2h[i] = transferred;
+        if (!tile.pairs.empty()) { tiles.push_back(std::move(tile)); }
     }
-    return d2h;
+    return tiles;
 }
 
 std::size_t ExpertSplit::cap_prompt_pairs(std::span<const int> uses, std::size_t cpu_count,

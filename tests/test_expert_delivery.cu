@@ -17,6 +17,7 @@
 #include <fstream>
 #include <memory>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -911,8 +912,9 @@ public:
 
 class WindowPairEcho final : public ExpertCpuProducts {
 public:
-    struct Window {
-        int first = 0, last = 0;
+    struct Tile {
+        int expert = -1;
+        std::vector<std::int32_t> pairs;
         std::vector<std::byte> inputs;
     };
 
@@ -920,13 +922,16 @@ public:
     bool prompt_windowed() const override { return true; }
     Done compute(const Work& work) override { return {work.ids.size() * 4, 0}; }
     Done compute_window(const Work& work) override {
+        Tile tile;
+        tile.expert = work.experts[0];
+        tile.pairs.assign(work.scatter.begin(), work.scatter.end());
         const std::size_t bytes = std::size_t(work.token_end - work.token_begin) * 6;
-        windows.push_back({work.token_begin, work.token_end,
-                           std::vector<std::byte>(work.inputs, work.inputs + bytes)});
+        tile.inputs.assign(work.inputs, work.inputs + bytes);
+        tiles.push_back(std::move(tile));
         std::memset(work.products, 0, work.scatter.size() * 4);
         return {work.scatter.size() * 4, 0};
     }
-    std::vector<Window> windows;
+    std::vector<Tile> tiles;
 };
 
 __global__ void partition(const std::int32_t* ids, const std::int32_t* cached, const std::int32_t* missing,
@@ -1050,11 +1055,10 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
     return ok ? 0 : 1;
 }
 
-// A short final prompt window packs every input slice at the start of its own plane. The mock
-// captures the bytes it receives, so this checks the delivery's actual D2H layout rather than a
-// second implementation of it.
-int prompt_window_layout(DeviceContext& device, const std::filesystem::path& path) {
-    constexpr int tokens = 17;
+// A prompt's inputs cross once in one full plane. The mock captures each expert tile's scatter and
+// the plane it receives, checking both the D2H layout and 33 tokens split as 16 + 16 + 1.
+int prompt_tile_layout(DeviceContext& device, const std::filesystem::path& path) {
+    constexpr int tokens = 33;
     Fixture fixture(false, path);
     WindowPairEcho echo;
     ExpertDeliveryOptions options;
@@ -1069,7 +1073,6 @@ int prompt_window_layout(DeviceContext& device, const std::filesystem::path& pat
     options.cpu.input_bytes = tokens * 6;
     options.cpu.product_bytes = tokens * 4;
     options.cpu.threads = 1;
-    options.cpu.prompt_window = 16;
     options.cpu.prompt_top_k = 1;
     options.cpu.prompt_row_bytes = 4;
     options.cpu.prompt_input_stride = {2, 4};
@@ -1093,18 +1096,17 @@ int prompt_window_layout(DeviceContext& device, const std::filesystem::path& pat
     delivery.await(device.stream);
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
 
-    bool ok = echo.windows.size() == 2;
-    for (std::size_t w = 0; w < echo.windows.size() && w < 2; ++w) {
-        const int begin = int(w) * 16, end = std::min(tokens, begin + 16);
-        // Each input's whole window slice is packed before the next input, just as copy_window()
-        // advances its plane offset by that input's actual byte count.
-        std::vector<std::byte> want;
-        want.insert(want.end(), first.begin() + begin * 2, first.begin() + end * 2);
-        want.insert(want.end(), second.begin() + begin * 4, second.begin() + end * 4);
-        ok = ok && echo.windows[w].first == begin && echo.windows[w].last == end &&
-             echo.windows[w].inputs == want;
+    bool ok = echo.tiles.size() == 3;
+    std::vector<std::byte> want = first;
+    want.insert(want.end(), second.begin(), second.end());
+    for (std::size_t i = 0; i < echo.tiles.size() && i < 3; ++i) {
+        const auto& tile = echo.tiles[i];
+        const std::size_t begin = i * 16, end = std::min<std::size_t>(tokens, begin + 16);
+        std::vector<std::int32_t> pairs(end - begin);
+        std::iota(pairs.begin(), pairs.end(), std::int32_t(begin));
+        ok = ok && tile.expert == 0 && tile.pairs == pairs && tile.inputs == want;
     }
-    std::printf("prompt window layout: windows=%zu %s\n", echo.windows.size(), ok ? "PASS" : "FAIL");
+    std::printf("prompt tiles: %zu %s\n", echo.tiles.size(), ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -1903,7 +1905,7 @@ int main(int argc, char** argv) {
             for (const bool cpu : {false, true}) { failures += replay_failure(device, path, cpu); }
             failures += replay_failure(device, path, false, true);
         }
-        failures += prompt_window_layout(device, path);
+        failures += prompt_tile_layout(device, path);
         // Last: it leaves allocator blocks behind, which admission_boundaries would count as free.
         failures += second_stage_reset(count, path);
         return failures ? 1 : 0;

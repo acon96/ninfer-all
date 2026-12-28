@@ -34,11 +34,11 @@
 // admission's.
 // A prompt-width call (wider than kCpuMissTokens, a single-chunk prompt's chunk) may instead
 // leave a share of every missing expert to the CPU (MissOptions::prefill_cpu_share): the CPU
-// computes them on the vector arithmetic in token windows (MissOptions::cpu_window) from compacted
-// products the second stage adds through their pair indices -- the prompt's last bits may then
-// differ from a share-off run (a fixed share stays reproducible run to run; a fitted one may not),
-// and the GPU keeps the matrix kernel for the rest. A window of one call's width is the expert-major
-// shape: one job per expert, its whole call's pairs, its weights read once. GGUF host experts only.
+// computes them in expert-major jobs on the vector arithmetic from compacted products the second
+// stage adds through their pair indices -- the prompt's last bits may then differ from a share-off
+// run (a fixed share stays reproducible run to run; a fitted one may not), and the GPU keeps the
+// matrix kernel for the rest. Each job groups one expert's pairs and cuts only at the 16-token
+// vector-row boundary. GGUF host experts only.
 #include "core/device.h"
 #include "core/expert_disk.h"
 #include "core/qtype.h"
@@ -137,22 +137,15 @@ struct MissOptions {
     // its CPU products end soonest, by times fitted to the earlier requests.
     bool cpu_balance             = false;
     // Prompt width: share of a prompt-wide call's (wider than kCpuMissTokens) missing experts the
-    // CPU computes on the vector arithmetic, in token windows of cpu_window tokens (GGUF host
-    // experts; the prompt's last bits may differ from a share-off run, a fixed share stays
-    // reproducible run to run). 0 (default): off -- such calls leave every miss to the GPU, as
-    // before.
+    // CPU computes on the vector arithmetic in expert-major jobs (GGUF host experts; the prompt's
+    // last bits may differ from a share-off run, a fixed share stays reproducible run to run). 0
+    // (default): off -- such calls leave every miss to the GPU, as before.
     double prefill_cpu_share     = 0.0;
     // Instead of a fixed prompt share, the split whose copies, CPU products and activation/product
     // traffic end soonest by times fitted to the earlier prompt calls (none until a minimum sample
     // count: the first calls take no share). The CPU line takes the product phases only, and the
-    // activation traffic is the busy token windows the split copies.
+    // activation traffic is the one full input plane.
     bool prefill_balance         = false;
-    // Tokens of one window a prompt-wide call's CPU jobs take, bounding the D2H input slice and the
-    // quantized activations; each expert's own activation holds its own rows, and the call's
-    // compacted products stay one buffer. ExpertSplit::kPrefillWindowMin..kPrefillWindowMax;
-    // 0: ExpertSplit::kPrefillWindowDefault. An expert's weights are read once per window it takes
-    // a token in, so a window as wide as the call gives one job per expert, its weights read once:
-    std::uint32_t cpu_window     = 64;
     // Receives the prompt share's per-call debug line (experts taken, pairs, bytes avoided,
     // D2H/H2D bytes, microseconds). Empty: no line.
     DiagnosticObserver diagnostic;

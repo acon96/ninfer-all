@@ -111,6 +111,38 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
     }
 }
 
+// The prompt tile's scatter is authoritative: product row i belongs to call pair scatter[i].
+// Validate the tile against its input range and expert list, and make a call-pair -> row map.
+int prompt_row_map(const ExpertCpuProducts::Work& work, int from, int to,
+                   std::vector<int>& row_of) {
+    if (work.scatter.empty() || work.experts.empty()) {
+        throw std::invalid_argument("Mistral 5 CPU experts: an empty prompt tile");
+    }
+    const int largest = *std::max_element(work.experts.begin(), work.experts.end());
+    if (largest < 0) { throw std::invalid_argument("Mistral 5 CPU experts: a negative expert"); }
+    std::vector<std::uint8_t> selected(std::size_t(largest) + 1, 0);
+    for (const auto e : work.experts) {
+        if (e < 0) { throw std::invalid_argument("Mistral 5 CPU experts: a negative expert"); }
+        selected[std::size_t(e)] = 1;
+    }
+    row_of.assign(work.ids.size(), -1);
+    for (std::size_t row = 0; row < work.scatter.size(); ++row) {
+        const int p = work.scatter[row];
+        if (p < from || p >= to) {
+            throw std::invalid_argument("Mistral 5 CPU experts: pair outside its input range");
+        }
+        const std::int32_t e = work.ids[std::size_t(p)];
+        if (e < 0 || std::size_t(e) >= selected.size() || selected[std::size_t(e)] == 0) {
+            throw std::invalid_argument("Mistral 5 CPU experts: pair outside the tile's experts");
+        }
+        if (row_of[std::size_t(p)] != -1) {
+            throw std::invalid_argument("Mistral 5 CPU experts: duplicate pair in a prompt tile");
+        }
+        row_of[std::size_t(p)] = int(row);
+    }
+    return int(work.scatter.size());
+}
+
 CpuExperts::CpuExperts(int latent, int width, int routes, bool tiled, std::vector<Formats> formats,
                        ops::GgufCpuBackend backend)
     : latent_(latent), width_(width), routes_(routes),
@@ -332,26 +364,31 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
         throw std::invalid_argument("Mistral 5 CPU experts: a window of whole tokens");
     }
     if (blocks(work.layer)) { return compute_window_blocks(work); }
+    // Validate and map the tile before reading its inputs. Only tokens used by this expert tile
+    // are converted; the delivery's full prompt plane is not reconverted for every tile.
+    std::vector<int> row_of;
+    const int prod_rows = prompt_row_map(work, from, to, row_of);
+    std::vector<int> token_row(std::size_t(tokens), -1), token_ids;
+    for (const auto p : work.scatter) {
+        const int token = p / routes - work.token_begin;
+        if (token_row[std::size_t(token)] < 0) {
+            token_row[std::size_t(token)] = int(token_ids.size());
+            token_ids.push_back(token);
+        }
+    }
     const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);
-    inputs_.resize(std::size_t(tokens) * latent);
+    inputs_.resize(token_ids.size() * std::size_t(latent));
     const auto converted = Clock::now();
-    for (std::size_t i = 0; i < inputs_.size(); ++i) {
-        inputs_[i] = std::bit_cast<float>(std::uint32_t(values[i]) << 16);
+    for (std::size_t i = 0; i < token_ids.size(); ++i) {
+        const auto* from_token = values + std::size_t(token_ids[i]) * latent;
+        for (int r = 0; r < latent; ++r) {
+            inputs_[i * std::size_t(latent) + r] =
+                std::bit_cast<float>(std::uint32_t(from_token[r]) << 16);
+        }
     }
     const double quantize_us =
         std::chrono::duration<double, std::micro>(Clock::now() - converted).count();
-    // The window's CPU pairs in ascending order: product row i of work.scatter's window is the
-    // i-th of them, as the delivery's scatter maps them.
-    is_cpu_.assign(std::size_t(*std::max_element(work.experts.begin(), work.experts.end())) + 1, 0);
-    for (const auto e : work.experts) { is_cpu_[std::size_t(e)] = 1; }
-    std::vector<int> row_of(std::size_t(to - from), -1);
-    int prod_rows = 0, widest = 0;
-    for (int p = from; p < to; ++p) {
-        const std::int32_t e = work.ids[std::size_t(p)];
-        if (e >= 0 && std::size_t(e) < is_cpu_.size() && is_cpu_[std::size_t(e)]) {
-            row_of[std::size_t(p - from)] = prod_rows++;
-        }
-    }
+    int widest = 0;
     groups_.clear();
     std::size_t columns = 0;
     for (std::size_t i = 0; i < work.experts.size(); ++i) {
@@ -360,7 +397,7 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
         }
         bool open = false;
         int count = 0;
-        for (int p = from; p < to; ++p) {
+        for (const auto p : work.scatter) {
             if (work.ids[std::size_t(p)] != work.experts[i]) { continue; }
             ++count;
             if (!open || groups_.back().size == kCpuColumns) {
@@ -401,7 +438,8 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
             call.activate = up;
             for (int c = 0; c < g.size; ++c) {
                 call.x[c] = up ? inputs_.data() +
-                                      std::size_t(g.pairs[c] / routes - work.token_begin) * latent
+                                      std::size_t(token_row[std::size_t(
+                                          g.pairs[c] / routes - work.token_begin)]) * latent
                                  : middle_.data() + (g.at + c) * width;
                 call.out[c] = (up ? middle_.data() : rows_.data()) + (g.at + c) * n;
             }
@@ -412,7 +450,7 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
             }
             if (up) { return; }
             for (int c = 0; c < g.size; ++c) {
-                auto* to_row = products + std::size_t(row_of[std::size_t(g.pairs[c] - from)]) * latent;
+                auto* to_row = products + std::size_t(row_of[std::size_t(g.pairs[c])]) * latent;
                 for (int r = task.begin; r < task.end; ++r) {
                     to_row[r] = std::uint16_t(std::bit_cast<std::uint32_t>(call.out[c][r]) >> 16);
                 }
@@ -448,18 +486,10 @@ ExpertCpuProducts::Done CpuExperts::compute_window_blocks(const Work& work) {
         const auto shape = gguf_block_shape(type);
         return std::int64_t(k) / shape.elements * shape.bytes;
     };
-    // The window's CPU pairs in ascending order: product row i is the i-th of them, as the
-    // delivery's scatter maps them.
-    is_cpu_.assign(std::size_t(*std::max_element(work.experts.begin(), work.experts.end())) + 1, 0);
-    for (const auto e : work.experts) { is_cpu_[std::size_t(e)] = 1; }
-    std::vector<int> row_of(std::size_t(to - from), -1);
-    int prod_rows = 0, widest = 0;
-    for (int p = from; p < to; ++p) {
-        const std::int32_t e = work.ids[std::size_t(p)];
-        if (e >= 0 && std::size_t(e) < is_cpu_.size() && is_cpu_[std::size_t(e)]) {
-            row_of[std::size_t(p - from)] = prod_rows++;
-        }
-    }
+    // The tile's scatter maps each call pair to its compacted product row.
+    std::vector<int> row_of;
+    const int prod_rows = prompt_row_map(work, from, to, row_of);
+    int widest = 0;
     const std::size_t count = work.experts.size();
     if (jobs_.size() < count) { jobs_.resize(count); }
     std::vector<std::size_t> active;
@@ -474,7 +504,7 @@ ExpertCpuProducts::Done CpuExperts::compute_window_blocks(const Work& work) {
         job.up   = reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]);
         job.down = reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]);
         job.pairs.clear();
-        for (int p = from; p < to; ++p) {
+        for (const auto p : work.scatter) {
             if (work.ids[std::size_t(p)] == work.experts[i]) { job.pairs.push_back(p); }
         }
         const int columns = int(job.pairs.size());
@@ -536,7 +566,7 @@ ExpertCpuProducts::Done CpuExperts::compute_window_blocks(const Work& work) {
                            std::size_t(latent), backend_);
         for (std::size_t c = 0; c < job.pairs.size(); ++c) {
             const float* row = job.rows.data() + c * latent;
-            auto* out        = products + std::size_t(row_of[std::size_t(job.pairs[c]) - from]) *
+            auto* out        = products + std::size_t(row_of[std::size_t(job.pairs[c])]) *
                                                  latent;
             for (int r = task.begin; r < task.end; ++r) {
                 out[r] = std::uint16_t(std::bit_cast<std::uint32_t>(bf16_value(row[r])) >> 16);

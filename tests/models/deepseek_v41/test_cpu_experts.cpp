@@ -1,6 +1,6 @@
 // DeepSeek-V4.1's CPU experts at prompt width: ExpertCpuProducts::compute_window()'s compacted
-// window products against the whole-call compute()'s per-token fixed-point sums (the same stored
-// blocks and the same q8_1 arithmetic, so the bits must meet), across windows, in the scatter's
+// tile products against the whole-call compute()'s per-token fixed-point sums (the same stored
+// blocks and the same q8_1 arithmetic, so the bits must meet), across tiles, in the scatter's
 // pair order, and against a naive per-pair recomputation of the documented products.
 
 #include "models/deepseek_v41/cpu_experts.h"
@@ -136,8 +136,8 @@ int main() {
     }
     const std::size_t product_bytes = std::size_t(kTokens) * kHidden * 8;
     std::vector<std::byte> whole_products(product_bytes);
-    // The window's products are per pair, compacted: one row per CPU pair, not per token.
-    std::vector<std::byte> window_products(ids.size() * kHidden * 8);
+    // The tile's products are per pair, compacted: one row per CPU pair, not per token.
+    std::vector<std::byte> tile_products(ids.size() * kHidden * 8);
 
     ExpertCpuProducts::Work whole_work;
     whole_work.layer    = 0;
@@ -183,7 +183,7 @@ int main() {
         }
     };
 
-    // The window plane of the call's tokens: their BF16 rows, the pairs' weights, the guards.
+    // The tile plane of the call's tokens: their BF16 rows, the pairs' weights, the guards.
     const auto plane_of = [&](int begin, int end) {
         std::vector<std::byte> plane(std::size_t(end - begin) * kHidden * 2 +
                                      std::size_t((end - begin) * kTop) * 4 +
@@ -199,7 +199,7 @@ int main() {
         return plane;
     };
 
-    // One window over the whole call: its rows are the call's CPU pairs in ascending order.
+    // One tile over the whole call: its rows are the call's CPU pairs in ascending order.
     {
         const std::vector<std::byte> plane = plane_of(0, kTokens);
         ExpertCpuProducts::Work work;
@@ -210,22 +210,22 @@ int main() {
         work.token_begin = 0;
         work.token_end   = kTokens;
         work.inputs      = plane.data();
-        work.products    = window_products.data();
+        work.products    = tile_products.data();
         work.pool        = nullptr;
         std::vector<std::int32_t> scatter(ids.size());
         std::iota(scatter.begin(), scatter.end(), 0);
         work.scatter = scatter;
         const auto done = cpu.compute_window(work);
         require(done.bytes == std::size_t(ids.size()) * kHidden * 8,
-                "the window's products fill their rows");
-        require(done.widest > 0 && done.jobs > 0, "the window counts jobs and its widest expert");
+                "the tile's products fill their rows");
+        require(done.widest > 0 && done.jobs > 0, "the tile counts jobs and its widest expert");
         require(done.phases.quantize + done.phases.gate_up + done.phases.middle + done.phases.down >
                     0,
-                "the window's phases took time");
+                "the tile's phases took time");
         std::vector<std::int64_t> sums(std::size_t(kTokens) * kHidden, 0), row(kHidden);
         bool naive_ok = true;
         for (std::size_t i = 0; i < ids.size(); ++i) {
-            const auto* got = reinterpret_cast<const std::int64_t*>(window_products.data()) +
+            const auto* got = reinterpret_cast<const std::int64_t*>(tile_products.data()) +
                               i * kHidden;
             naive(int(i), row.data());
             for (int r = 0; r < kHidden; ++r) {
@@ -233,7 +233,7 @@ int main() {
                 sums[std::size_t(int(i) / kTop) * kHidden + r] += got[r];
             }
         }
-        require(naive_ok, "the window's rows equal the naive per-pair products");
+        require(naive_ok, "the tile's rows equal the naive per-pair products");
         const auto* whole_sums = reinterpret_cast<const std::int64_t*>(whole_products.data());
         bool sums_ok = true;
         for (int t = 0; t < kTokens; ++t) {
@@ -244,10 +244,10 @@ int main() {
                 }
             }
         }
-        require(sums_ok, "the window's per-token sums equal the whole call's");
+        require(sums_ok, "the tile's per-token sums equal the whole call's");
     }
 
-    // Two windows: the rows in window order, scattered, meet the same sums.
+    // Two tiles: the rows in tile order, scattered, meet the same sums.
     {
         const int split = 4;
         std::vector<std::int64_t> sums(std::size_t(kTokens) * kHidden, 0);
@@ -263,16 +263,16 @@ int main() {
             work.token_begin = begin;
             work.token_end   = end;
             work.inputs      = plane.data();
-            work.products    = window_products.data();
+            work.products    = tile_products.data();
             work.pool        = nullptr;
             std::vector<std::int32_t> scatter;
             for (int p = begin * kTop; p < end * kTop; ++p) { scatter.push_back(p); }
             work.scatter = scatter;
             const auto done = cpu.compute_window(work);
             const std::size_t rows = done.bytes / (std::size_t(kHidden) * 8);
-            require(rows == scatter.size(), "the window's rows match its scatter");
+            require(rows == scatter.size(), "the tile's rows match its scatter");
             for (std::size_t i = 0; i < rows; ++i) {
-                const auto* got = reinterpret_cast<const std::int64_t*>(window_products.data()) +
+                const auto* got = reinterpret_cast<const std::int64_t*>(tile_products.data()) +
                                   i * kHidden;
                 std::vector<std::int64_t> row(kHidden);
                 naive(scatter[i], row.data());
@@ -282,7 +282,7 @@ int main() {
                 }
             }
         }
-        require(ok, "both windows' rows equal the naive per-pair products");
+        require(ok, "both tiles' rows equal the naive per-pair products");
         const auto* whole_sums = reinterpret_cast<const std::int64_t*>(whole_products.data());
         bool sums_ok = true;
         for (int t = 0; t < kTokens; ++t) {
@@ -293,7 +293,49 @@ int main() {
                 }
             }
         }
-        require(sums_ok, "the two windows' sums equal the whole call's");
+        require(sums_ok, "the two tiles' sums equal the whole call's");
+    }
+
+    // One expert's noncontiguous pairs over the full input plane: the tile's scatter, rather than
+    // the token range, determines both the jobs and the compacted rows.
+    {
+        int expert = 0, most = -1;
+        for (int e = 0; e < kExperts; ++e) {
+            const int count = int(std::count(ids.begin(), ids.end(), e));
+            if (count > most) { most = count; expert = e; }
+        }
+        std::vector<std::int32_t> tile_pairs;
+        for (std::size_t p = 0; p < ids.size(); ++p) {
+            if (ids[p] == expert) { tile_pairs.push_back(std::int32_t(p)); }
+        }
+        const std::vector<std::byte> plane = plane_of(0, kTokens);
+        std::vector<std::int32_t> tile_experts{expert};
+        std::vector<std::vector<const std::byte*>> tile_blobs{blobs[std::size_t(expert)]};
+        ExpertCpuProducts::Work work;
+        work.layer       = 0;
+        work.experts     = tile_experts;
+        work.blobs       = tile_blobs;
+        work.ids         = ids;
+        work.token_begin = 0;
+        work.token_end   = kTokens;
+        work.inputs      = plane.data();
+        work.products    = tile_products.data();
+        work.pool        = nullptr;
+        work.scatter     = tile_pairs;
+        const auto done  = cpu.compute_window(work);
+        require(done.bytes == tile_pairs.size() * kHidden * 8,
+                "a single-expert tile writes exactly its scatter rows");
+        bool tile_ok = true;
+        std::vector<std::int64_t> row(kHidden);
+        for (std::size_t i = 0; i < tile_pairs.size(); ++i) {
+            naive(tile_pairs[i], row.data());
+            const auto* got = reinterpret_cast<const std::int64_t*>(tile_products.data()) +
+                              i * kHidden;
+            for (int r = 0; r < kHidden; ++r) {
+                if (got[r] != row[r]) { tile_ok = false; }
+            }
+        }
+        require(tile_ok, "a single-expert tile equals the naive products at its call pairs");
     }
 
     if (failures == 0) {

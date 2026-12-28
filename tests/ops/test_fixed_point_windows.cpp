@@ -1,10 +1,10 @@
 // The 2^-32 fixed-point merge of a prompt's CPU-computed experts: the sum over a token's pairs is
 // integer addition of per-pair contributions, so it does not depend on the order the pairs arrive
-// in -- the property the prompt-width share's token windows and compacted product buffer rely on
-// (CPU_PREFILL_OFFLOAD_DESIGN.md invariant 3). The per-pair contribution is round(value * weight *
+// in -- the property the prompt-width share's expert tiles and compacted product buffer rely on
+// (the compacted-scatter invariant). The per-pair contribution is round(value * weight *
 // 2^32), clamped, ties to even: checked here against its FP64 definition on the host (the device
-// test covers the kernel's own path), and the sums are compared bit for bit across window sizes
-// 32/64/128 in forward, reversed and interleaved window orders, and across compaction
+// test covers the kernel's own path), and the sums are compared bit for bit across
+// expert-major 16-token tiles in forward, reversed and interleaved orders, and across compaction
 // permutations of the CPU pairs' product rows with their scatter map.
 //
 // Host only: no device, no Op library.
@@ -13,6 +13,7 @@
 #define __device__
 #define __forceinline__ inline
 #include "ops/common/fixed_point.cuh"
+#include "ninfer/expert_limits.h"
 #undef __host__
 #undef __device__
 #undef __forceinline__
@@ -101,7 +102,7 @@ std::vector<long long> call_sums(const std::vector<float>& values,
     return sums;
 }
 
-// The merge the second stage performs: each window's (or each compacted row's) contributions added
+// The merge the second stage performs: each tile's (or each compacted row's) contributions added
 // into the plane as they arrive. `order` gives the arrival order of the pairs.
 std::vector<long long> merge_in_order(const std::vector<float>& values,
                                       const std::vector<float>& weights, int tokens, int top,
@@ -113,9 +114,9 @@ std::vector<long long> merge_in_order(const std::vector<float>& values,
     return plane;
 }
 
-void window_and_compaction_orders() {
+void tile_and_compaction_orders() {
     std::mt19937 rng(7);
-    constexpr int kTokens = 512, kTop = 10;
+    constexpr int kTokens = 512, kTop = 10, kExperts = 23;
     const std::size_t pairs = std::size_t(kTokens) * kTop;
     std::vector<float> values(pairs), weights(pairs);
     std::normal_distribution<float> normal(0.0F, 4.0F);
@@ -125,52 +126,56 @@ void window_and_compaction_orders() {
         weights[p] = unit(rng);
     }
     // The clamp's corners among the pairs: a saturated contribution must land the same wherever.
-    for (std::size_t p = 0; p < pairs; p += 512) {
-        values[p] = 1e30F;
-    }
+    for (std::size_t p = 0; p < pairs; p += 512) { values[p] = 1e30F; }
     const auto reference_sums = call_sums(values, weights, kTokens, kTop);
 
-    // Windows of 32/64/128 tokens, forward, reversed and interleaved: every arrangement's plane is
-    // the pair-order plane's bits.
-    for (const int window : {32, 64, 128}) {
-        std::vector<std::vector<int>> windows;
-        for (int t0 = 0; t0 < kTokens; t0 += window) {
-            const int t1 = std::min(kTokens, t0 + window);
-            std::vector<int> ids;
-            for (int t = t0; t < t1; ++t) {
-                for (int k = 0; k < kTop; ++k) { ids.push_back(t * kTop + k); }
+    // Group the call's pairs by expert first, then make 16-pair tiles. With this route pattern an
+    // expert occurs at most once per token, so each tile is also at most 16 distinct tokens.
+    std::vector<std::vector<int>> by_expert(kExperts);
+    for (std::size_t p = 0; p < pairs; ++p) {
+        const int token = int(p) / kTop, route = int(p) % kTop;
+        by_expert[std::size_t((token + route) % kExperts)].push_back(int(p));
+    }
+    std::vector<std::vector<int>> tiles;
+    for (const auto& group : by_expert) {
+        for (std::size_t begin = 0; begin < group.size(); begin += kCpuExpertTileTokens) {
+            const std::size_t end = std::min(group.size(), begin + kCpuExpertTileTokens);
+            tiles.emplace_back(group.begin() + std::ptrdiff_t(begin),
+                               group.begin() + std::ptrdiff_t(end));
+        }
+    }
+    check(!tiles.empty(), "expert tiles cover the call");
+
+    // Forward, reversed and interleaved tile order: every arrangement's plane is the pair-order
+    // plane's bits, including overflow tiles of one expert.
+    {
+        std::vector<int> order;
+        for (const auto& tile : tiles) { order.insert(order.end(), tile.begin(), tile.end()); }
+        check(order.size() == pairs, "forward tiles cover every pair");
+        check(merge_in_order(values, weights, kTokens, kTop, order) == reference_sums,
+              "expert tiles, forward");
+    }
+    {
+        std::vector<int> order;
+        for (auto tile = tiles.rbegin(); tile != tiles.rend(); ++tile) {
+            order.insert(order.end(), tile->begin(), tile->end());
+        }
+        check(merge_in_order(values, weights, kTokens, kTop, order) == reference_sums,
+              "expert tiles, reversed");
+    }
+    {
+        std::vector<int> order;
+        order.reserve(pairs);
+        const std::size_t widest = std::max_element(tiles.begin(), tiles.end(),
+            [](const auto& a, const auto& b) { return a.size() < b.size(); })->size();
+        for (std::size_t i = 0; i < widest; ++i) {
+            for (const auto& tile : tiles) {
+                if (i < tile.size()) { order.push_back(tile[i]); }
             }
-            windows.push_back(std::move(ids));
         }
-        // Forward.
-        {
-            std::vector<int> order;
-            for (const auto& w : windows) { order.insert(order.end(), w.begin(), w.end()); }
-            check(merge_in_order(values, weights, kTokens, kTop, order) == reference_sums,
-                  "windows of " + std::to_string(window) + ", forward");
-        }
-        // Reversed window order.
-        {
-            std::vector<int> order;
-            for (auto w = windows.rbegin(); w != windows.rend(); ++w) {
-                order.insert(order.end(), w->begin(), w->end());
-            }
-            check(merge_in_order(values, weights, kTokens, kTop, order) == reference_sums,
-                  "windows of " + std::to_string(window) + ", reversed");
-        }
-        // Interleaved: one pair-row of each window in turn, as two ranks' windows overlap.
-        if (windows.size() >= 2) {
-            std::vector<int> order;
-            order.reserve(pairs);
-            for (std::size_t i = 0; i < windows.front().size(); ++i) {
-                for (const auto& w : windows) {
-                    if (i < w.size()) { order.push_back(w[i]); }
-                }
-            }
-            check(order.size() == pairs, "the interleaving covers every pair");
-            check(merge_in_order(values, weights, kTokens, kTop, order) == reference_sums,
-                  "windows of " + std::to_string(window) + ", interleaved");
-        }
+        check(order.size() == pairs, "interleaved tiles cover every pair");
+        check(merge_in_order(values, weights, kTokens, kTop, order) == reference_sums,
+              "expert tiles, interleaved");
     }
 
     // Compaction: the CPU takes some of the call's pairs (here: two of every token's three route
@@ -180,31 +185,27 @@ void window_and_compaction_orders() {
     for (int trial = 0; trial < 8; ++trial) {
         std::vector<int> scatter, rest;
         for (std::size_t p = 0; p < pairs; ++p) {
-            if ((p + std::size_t(trial)) % 3 != 0) {
-                scatter.push_back(int(p));
-            } else {
-                rest.push_back(int(p));
-            }
+            if ((p + std::size_t(trial)) % 3 != 0) { scatter.push_back(int(p)); }
+            else { rest.push_back(int(p)); }
         }
-        // Shuffle both sides' arrival orders: the products come back in any order.
         for (std::vector<int>* ids : {&scatter, &rest}) {
             for (std::size_t i = ids->size(); i-- > 0;) {
                 std::swap((*ids)[i], (*ids)[rng() % (i + 1)]);
             }
         }
         std::vector<int> arrival = scatter;
-        arrival.insert(arrival.end(), rest.begin(), rest.end()); // the CPU's rows, then the GPU's
+        arrival.insert(arrival.end(), rest.begin(), rest.end());
         check(merge_in_order(values, weights, kTokens, kTop, arrival) == reference_sums,
               "compacted rows, shuffled (trial " + std::to_string(trial) + ")");
     }
 
-    // Eight parts, as add_fixed_parts takes: the windows' planes added as separate parts.
+    // Eight parts, as add_fixed_parts takes: distribute whole expert tiles among the parts.
     {
         std::vector<std::vector<long long>> parts;
-        for (int w = 0; w < 8; ++w) {
+        for (int part = 0; part < 8; ++part) {
             std::vector<int> order;
-            for (int t = w; t < kTokens; t += 8) {
-                for (int k = 0; k < kTop; ++k) { order.push_back(t * kTop + k); }
+            for (std::size_t i = std::size_t(part); i < tiles.size(); i += 8) {
+                order.insert(order.end(), tiles[i].begin(), tiles[i].end());
             }
             parts.push_back(merge_in_order(values, weights, kTokens, kTop, order));
         }
@@ -212,7 +213,7 @@ void window_and_compaction_orders() {
         for (const auto& part : parts) {
             for (int t = 0; t < kTokens; ++t) { summed[t] += part[t]; }
         }
-        check(summed == reference_sums, "eight parts added as integers");
+        check(summed == reference_sums, "eight expert-tile parts added as integers");
     }
 }
 
@@ -221,7 +222,7 @@ void window_and_compaction_orders() {
 int main() {
     try {
         per_pair_rounding();
-        window_and_compaction_orders();
+        tile_and_compaction_orders();
     } catch (const std::exception& e) {
         std::cerr << "threw: " << e.what() << '\n';
         return 1;

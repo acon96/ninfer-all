@@ -539,7 +539,7 @@ tokens/s on the 48-token windows and decoded 176.3-181.2 instead of 173.3-177.3 
 `1`, `0.75` and `0.5` 43.4, 51.4 and 65.3. An expert the CPU computed takes no slot and crosses no
 bus; the expert cache's rounds decide whether it enters the cache ([the expert
 cache](#the-expert-cache)). The CPU threads are pinned one to a physical core and spin while
-requests decode or a prompt's CPU windows compute, so a call's products start without a wake-up;
+requests decode or a prompt's CPU tiles compute, so a call's products start without a wake-up;
 the thread that drives the GPU is left unpinned.
 
 The default pool has a thread per physical core, and leaves one usable CPU in eight free where cores
@@ -680,35 +680,22 @@ the matrix kernel's arithmetic no longer matches the CPU's vector products, so u
 prompt's last bits may differ from a share-off run. A fixed share (for example `0.25`) picks the
 same experts every run and stays reproducible; `auto` fits the split to the prompt calls' own copy
 and CPU product times -- the CPU product phases only, leaving out the copies' waits and the GPU
-rounds' host enqueue -- prices the busy token windows a candidate split actually copies rather
-than the whole input plane, and takes no share until its first few prompt calls, so it may vary
+rounds' host enqueue -- prices the full input plane's copy, and takes no share until its first few
+prompt calls, so it may vary
 near-tie tokens between runs.
 
-The call's tokens run through the CPU in windows of 64 (`MissOptions::cpu_window`, 16..4096): each
-window's BF16 activations cross the bus on a stream of their own beside the rank's expert copy
-stream, while the window before it computes, so a window's copy is never ordered behind the GPU's
-expert-copy rounds; a window no CPU expert takes is skipped outright, and a window's jobs and
-activation buffers are reused across windows and calls, each expert's own activation holding its own
-rows. The CPU workers spin while the windows
-compute, and only the window's tokens that route to a CPU expert are quantized. The products come
-back compacted -- one FP32 row per CPU pair, at most 128 MiB per call, the share giving way from
-its most-paired expert first -- with each row's call pair index, so the second stage adds them into
-the same 2^-32 fixed-point sum as its own, in any order. The GPU keeps the matrix kernel for the
-rest.
+The prompt's BF16 input planes cross the bus once on a stream of their own beside the rank's expert
+copy stream. `ExpertSplit::prompt_cpu_tiles` first groups every routed pair by expert, then cuts
+that expert's pairs only at the 16-distinct-token vector-row boundary. A hot expert with 33 tokens
+therefore makes 16-, 16- and 1-token jobs. Each job reads its expert's weights once for its tile;
+overflow continues in the next job. Only the tokens used by the CPU jobs are quantized, and each
+job's activation and row buffers are reused across calls.
 
-An expert's weights are read once per window it takes a token in, so the window width sets the CPU's
-weight traffic: at 64 tokens a window, an expert with six pairs reads its weights six times.
-`NINFER_PREFILL_CPU_WINDOW` forces another width (16..4096 tokens, an A/B route for diagnosis rather
-than a serving mode) -- one as wide as the prompt chunk reads each expert's weights for the whole
-call at once instead of once per window. Inside a window an expert's tokens are cut into blocks of
-the width the CPU's vector rows cover in one weight pass (16 by default): past it the rows are the
-scalar ones, measured fifty times slower a token, so a hot expert pays one weight read per block of
-that width. `NINFER_GGUF_CPU_VECTOR_TOKENS` moves that width (1..64, the compiled tile), which bounds
-the block size and every family's CPU products alike, so one build A/Bs the widths; the rows
-benchmark's `--vector-tokens` sweep measures them, and widths past 16 are qualified for the formats
-`test_gguf_expert_cpu` names -- Q3_K's rows are not, which is why 16 is the default. The prompt debug
-line names the window and job counts with the pairs and the widest expert's fan-in, so `1 window` is
-the wide shape and 64 is the default.
+The products come back compacted -- one product row per CPU pair, at most 128 MiB per call, the share
+giving way from its most-paired expert first -- with each row's call pair index, so the second stage
+adds them into the same 2^-32 fixed-point sum as its own, in any order. The GPU keeps the matrix
+kernel for the rest. The 16-token boundary is shared by the delivery planner and the GGUF vector
+rows; there is no prompt-window width or runtime vector-width override.
 
 This is a short-chunk feature. The CPU's experts cross no bus as *weights*, but their activations
 (D2H) and products (H2D) do, and the planner's byte ceiling skips any split whose saved expert

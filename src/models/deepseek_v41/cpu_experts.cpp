@@ -196,7 +196,7 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
         (to - from) % top != 0 || work.experts.empty()) {
         throw std::invalid_argument("DeepSeek-V4.1 CPU experts: a window of whole tokens");
     }
-    // The window plane: the window's BF16 rows, its pairs' route weights and its tokens' guard
+    // The full prompt plane: its BF16 rows, the tile's pair route weights and its tokens' guard
     // factors, back to back at the delivery's prompt_input_stride.
     const auto* base       = reinterpret_cast<const std::uint8_t*>(work.inputs);
     const std::size_t xb_bytes = std::size_t(work.token_end - work.token_begin) * hidden_ * 2;
@@ -207,7 +207,7 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
                                             layer.down_row_bytes, layer.split, layer.up,
                                             layer.up_row_bytes};
     const auto stats = ops::gguf_window_experts(
-        window_layer, work.experts, work.blobs, work.ids,
+        window_layer, work.experts, work.blobs, work.ids, work.scatter,
         reinterpret_cast<const std::uint16_t*>(base), weights, work.token_begin, work.token_end,
         top, hidden_, width_, reinterpret_cast<std::uint64_t*>(work.products), work.pool,
         backend_,

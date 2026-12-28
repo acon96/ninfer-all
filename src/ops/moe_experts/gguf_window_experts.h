@@ -66,9 +66,9 @@ struct Job {
 
 } // namespace gguf_window_detail
 
-// `xb`: the window's BF16 rows [tokens][hidden]. `weights`: the pairs' FP32 route weights, by
-// call pair. `products`: the compacted fixed-point rows, prod_rows of `hidden` int64 each, in
-// the window's CPU-pair order (the delivery's scatter map). `activate(gate, up, width, token,
+// `xb`: the call's BF16 rows [tokens][hidden]. `pair_ids`: this tile's call pair indices, in
+// scatter order. `weights`: the pairs' FP32 route weights, by call pair. `products`: one compacted
+// fixed-point row of `hidden` int64 values per entry of `pair_ids`. `activate(gate, up, width, token,
 // pair, job, column, out)` writes one column's BF16 middle from its gate and up rows; `weight(
 // pair, column)` gives the weight its down product carries (the route weight, folded with any
 // guard the family applies). Returns the bytes written and the phases' times.
@@ -76,7 +76,8 @@ template <class Activate, class Weight>
 GgufWindowStats gguf_window_experts(const GgufWindowLayer& layer,
                                     std::span<const std::int32_t> experts,
                                     std::span<const std::vector<const std::byte*>> blobs,
-                                    std::span<const std::int32_t> ids, const std::uint16_t* xb,
+                                    std::span<const std::int32_t> ids,
+                                    std::span<const std::int32_t> pair_ids, const std::uint16_t* xb,
                                     const float* weights, int token_begin, int token_end, int top_k,
                                     int hidden, int width, std::uint64_t* products,
                                     CpuSpinPool* pool, GgufCpuBackend backend, Activate&& activate,
@@ -87,14 +88,20 @@ GgufWindowStats gguf_window_experts(const GgufWindowLayer& layer,
     const int from  = std::max(0, token_begin * top_k);
     const int to    = std::min(pairs, token_end * top_k);
     const int tokens = token_end - token_begin;
-    if (tokens <= 0 || from >= to || (to - from) % top_k != 0 || experts.empty()) {
+    if (tokens <= 0 || from >= to || (to - from) % top_k != 0 || experts.empty() ||
+        pair_ids.empty()) {
         throw std::invalid_argument("gguf window experts: a window of whole tokens");
+    }
+    for (const auto p : pair_ids) {
+        if (p < from || p >= to) {
+            throw std::invalid_argument("gguf window experts: pair outside its input range");
+        }
     }
     std::vector<Job> jobs(experts.size());
     for (std::size_t i = 0; i < experts.size(); ++i) {
         Job& job   = jobs[i];
         job.expert = experts[i];
-        for (int p = from; p < to; ++p) {
+        for (const auto p : pair_ids) {
             if (ids[std::size_t(p)] != job.expert) { continue; }
             job.pairs.push_back(p);
             job.tokens.push_back(p / top_k - token_begin);
@@ -123,19 +130,26 @@ GgufWindowStats gguf_window_experts(const GgufWindowLayer& layer,
     }
     int widest = 0;
     for (const auto& job : jobs) { widest = std::max(widest, int(job.pairs.size())); }
-    // The window's CPU pairs in ascending order: product row i is the i-th of them, as the
-    // delivery's scatter maps them.
+    // The tile's scatter is authoritative: map each call pair to its compacted product row.
     std::vector<std::uint8_t> is_cpu(
         std::size_t(*std::max_element(experts.begin(), experts.end())) + 1, 0);
     for (const auto e : experts) { is_cpu[std::size_t(e)] = 1; }
-    std::vector<int> row_of(std::size_t(to - from), -1);
-    int rows = 0;
-    for (int p = from; p < to; ++p) {
-        const std::int32_t e = ids[std::size_t(p)];
-        if (e >= 0 && std::size_t(e) < is_cpu.size() && is_cpu[std::size_t(e)]) {
-            row_of[std::size_t(p - from)] = rows++;
+    std::vector<int> row_of(ids.size(), -1);
+    for (std::size_t row = 0; row < pair_ids.size(); ++row) {
+        const int p = pair_ids[row];
+        if (p < from || p >= to) {
+            throw std::invalid_argument("gguf window experts: pair outside its input range");
         }
+        const std::int32_t e = ids[std::size_t(p)];
+        if (e < 0 || std::size_t(e) >= is_cpu.size() || is_cpu[std::size_t(e)] == 0) {
+            throw std::invalid_argument("gguf window experts: pair outside the tile's experts");
+        }
+        if (row_of[std::size_t(p)] != -1) {
+            throw std::invalid_argument("gguf window experts: duplicate pair in a prompt tile");
+        }
+        row_of[std::size_t(p)] = int(row);
     }
+    const int rows = int(pair_ids.size());
     // Quantize: each column's BF16 token as q8_1, a column a task.
     std::vector<std::pair<std::size_t, int>> columns;
     double cost = 0;
@@ -215,7 +229,7 @@ GgufWindowStats gguf_window_experts(const GgufWindowLayer& layer,
                 // compacted active ordinal (the scatter order remains independent of this index).
                 const float wgt = weight(job.pairs[j], active[i], j);
                 const float* row = job.rows.data() + j * hidden;
-                auto* to = products + std::size_t(row_of[std::size_t(job.pairs[j]) - from]) * hidden;
+                auto* to = products + std::size_t(row_of[std::size_t(job.pairs[j])]) * hidden;
                 for (int r = begin; r < end; ++r) {
                     to[r] = static_cast<std::uint64_t>(fixed_product(row[r], wgt));
                 }

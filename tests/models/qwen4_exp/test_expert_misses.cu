@@ -765,28 +765,28 @@ void wide_call(DeviceContext& device, cudaStream_t stream, double cpu_share, boo
     f.misses->raise_failure();
 }
 
-// The explicit prompt marker, not the call width, selects the prompt-window CPU path. The same
+// The explicit prompt marker, not the call width, selects the prompt CPU path. The same
 // 65-token call is run once as a non-prompt wide call and once as a prompt; only the latter may
-// copy its input plane through the prompt windows.
-std::uint64_t prompt_window_bytes(DeviceContext& device, cudaStream_t stream, bool prompt) {
+// copy its full input plane through the prompt's own copy stream.
+std::uint64_t prompt_input_bytes(DeviceContext& device, cudaStream_t stream, bool prompt) {
     constexpr int tokens = int(kCpuMissTokens) + 1;
     WideFixture f(device, 0.0, false, {}, false, 0, 1.0, tokens);
     const Tensor routed(f.ids.p, DType::I32, {kTop, tokens});
     const Tensor m(f.input.p, DType::BF16, {kHidden, tokens});
     (void)f.misses->begin(0, routed, m, tokens, ops::GgufMoeWeights{}, stream);
-    f.misses->stage_wide(0, stream, prompt, [](const Tensor&) {});
+    (void)f.misses->stage_wide(0, stream, prompt, [](const Tensor&) {});
     f.misses->raise_failure();
     return f.misses->stats().prompt_d2h_bytes;
 }
 
 void prompt_gate(DeviceContext& device, cudaStream_t stream) {
-    Watchdog guard("prompt window gate");
+    Watchdog guard("prompt input gate");
     constexpr int tokens = int(kCpuMissTokens) + 1;
-    const std::uint64_t nonprompt = prompt_window_bytes(device, stream, false);
-    const std::uint64_t prompt = prompt_window_bytes(device, stream, true);
-    expect(nonprompt == 0, "a non-prompt wide call takes no prompt-window D2H copies");
+    const std::uint64_t nonprompt = prompt_input_bytes(device, stream, false);
+    const std::uint64_t prompt = prompt_input_bytes(device, stream, true);
+    expect(nonprompt == 0, "a non-prompt wide call takes no prompt D2H copies");
     expect(prompt == std::uint64_t(tokens) * kHidden * 2,
-           "a marked prompt copies every input window, including its short final window");
+           "a marked prompt copies its full input plane once");
 }
 
 // Misses beside a cache with `slots` free slots, two of three experts in a file.

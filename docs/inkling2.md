@@ -756,7 +756,7 @@ experts in RAM, a prompt of up to 64 tokens
 (`--expert-dma-share`, `--expert-cpu-threads`; at 9 to 64 tokens when the call's experts take the
 vector kernels, [GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)) computed from the stored blocks into the same
 2^-32 fixed-point sums. A single-chunk prompt's wide call may instead leave a share of every
-missing expert to CPU threads in token windows (`--expert-prefill-cpu-share`, off by default),
+missing expert to CPU threads in expert-major tiles of at most 16 tokens (`--expert-prefill-cpu-share`, off by default),
 on host or disk experts, not with `--tensor-parallel`.
 as the GPU's, so outputs do not depend on the split. A model whose calls run on
 BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has no CPU share: the GPU copies every miss. On an

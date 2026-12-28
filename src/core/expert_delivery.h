@@ -55,7 +55,7 @@ struct ExpertDeliveryLayer {
 };
 class CpuSpinPool;
 
-// The CPU product phases of one prompt-width window (ExpertCpuProducts::compute_window),
+// The CPU product phases of one expert-major prompt tile (ExpertCpuProducts::compute_window),
 // microseconds each: the activation's quantization, the gate and up rows, the middle and the down
 // rows. The planner's CPU line takes their sum and nothing else -- no copy wait, no GPU round's
 // host enqueue -- so a fitted split never charges a stall to the CPU.
@@ -65,19 +65,19 @@ struct ExpertCpuPhases {
 
 // A family's CPU products of the routed experts a call leaves to the CPU: computed from the
 // experts' stored bytes in host memory for the call's inputs that begin() copied to the host, into
-// the products the family's second stage adds after await(). They reproduce the GPU's products bit
-// for bit, so how a call splits its misses never changes a result. A family that serves prompt
-// width (prompt_windowed()) computes its windows on the vector arithmetic instead: those products
-// may differ from the GPU's in their last bits, and a fixed share stays reproducible run to run
-// while a fitted one may not.
+// the products the family's second stage adds after await(). Narrow calls reproduce the GPU's
+// products bit for bit, so how a call splits its misses never changes a result. A family that
+// serves prompt width (prompt_windowed()) uses the vector arithmetic for its expert-major prompt
+// jobs instead: those products may differ from the GPU's in their last bits, and a fixed share
+// stays reproducible run to run while a fitted one may not.
 class ExpertCpuProducts {
 public:
     virtual ~ExpertCpuProducts() = default;
     // Whether the CPU computes `layer`'s experts.
     [[nodiscard]] virtual bool supports(std::size_t layer) const = 0;
-    // Whether compute_window() serves the family's products in token windows with compacted
-    // products (ExpertCpuOptions::prompt_window). False (the default): the family serves whole
-    // calls through compute() only, and a delivery leaves a prompt-width call's misses to the GPU.
+    // Whether compute_window() serves the family's products in expert-major prompt tiles with
+    // compacted products. False (the default): the family serves whole calls through compute()
+    // only, and a delivery leaves a prompt-width call's misses to the GPU.
     [[nodiscard]] virtual bool prompt_windowed() const { return false; }
     struct Work {
         std::size_t layer = 0;
@@ -85,12 +85,12 @@ public:
         // blobs[i][b]: blob b of experts[i] in host memory (a disk expert's read for this call).
         std::span<const std::vector<const std::byte*>> blobs;
         std::span<const std::int32_t> ids; // every pair's expert, as begin() received them
-        const std::byte* inputs = nullptr; // the device inputs begin() copied, in order
+        const std::byte* inputs = nullptr; // call inputs; prompt tiles receive the packed full plane
         std::byte* products     = nullptr; // ExpertCpuOptions::product_bytes
         CpuSpinPool* pool       = nullptr; // the service thread and its pinned workers
-        // compute_window() only: the call's tokens [token_begin, token_end) this window serves,
-        // and the scatter map of its compacted products -- product row i of the window's CPU-pair
-        // ordinal is the product of the call's pair scatter[i] (an index into the call's ids).
+        // compute_window() only: the call's token range [token_begin, token_end), which is the
+        // whole prompt plane for a prompt tile, and the tile's scatter map of compacted products --
+        // product row i is the product of the call's pair scatter[i] (an index into the call's ids).
         // Empty in compute()'s whole-call Work, whose products are pair-indexed as today.
         std::int32_t token_begin = 0, token_end = 0;
         std::span<const std::int32_t> scatter;
@@ -101,8 +101,8 @@ public:
         // ExpertCpuOptions::product_bytes): only those reach the device.
         std::size_t bytes   = 0;
         double microseconds = 0; // the products' time: the phases only, never a copy wait
-        // compute_window() only: the phases' split, the window's job count and the widest expert's
-        // pairs in it (the delivery takes the call's max and the sums for its debug line).
+        // compute_window() only: the phases' split, the tile's active job count and its widest
+        // expert's pairs (the delivery takes the call's max and sums for its debug line).
         ExpertCpuPhases phases;
         std::uint32_t jobs   = 0;
         int widest           = 0;
@@ -111,13 +111,12 @@ public:
     // Writes the products of the pairs routed to work.experts. Runs on the delivery's service
     // thread, after the call's copies are issued.
     virtual Done compute(const Work& work) = 0;
-    // One prompt-width window (prompt_windowed()): the products of work.experts' pairs of the
-    // window's tokens [work.token_begin, work.token_end), written compactly into work.products --
-    // row i of the window's CPU-pair ordinal for pair work.scatter[i] -- so a family's second
-    // stage adds them through the scatter map into its fixed-point sum, which integer addition
-    // keeps independent of the window order. work.inputs points at the window's first token's
-    // input. Runs on the delivery's service thread like compute(). Unsupported without
-    // prompt_windowed().
+    // One expert-major prompt tile (prompt_windowed()): the products of the tile's pairs in
+    // work.scatter, written compactly into work.products in that order -- row i is the product of
+    // call pair work.scatter[i]. The family's second stage adds them through the scatter map into
+    // its fixed-point sum, which integer addition keeps independent of tile order. work.inputs
+    // points at the full prompt input plane; work.token_begin/end delimit that plane. Runs on the
+    // delivery's service thread like compute(). Unsupported without prompt_windowed().
     virtual Done compute_window(const Work& work) {
         (void)work;
         return {};
@@ -125,7 +124,7 @@ public:
 };
 
 // --expert-prefill-cpu-share: the share 0..1 of a prompt call's wide call's missing experts the
-// CPU computes in the delivery's token windows. Unset and not balancing: off. A fitted split
+// CPU computes in expert-major 16-token tiles. Unset and not balancing: off. A fitted split
 // takes no share until the fit has seen enough prompt calls.
 struct PromptCpuOptions {
     std::optional<float> share;
@@ -143,23 +142,16 @@ struct ExpertCpuOptions {
     // file_pool_place().
     std::uint32_t threads    = 0;
     std::uint32_t first_core = 0; // the pool's first physical core (another pool holds those before)
-    // Prompt width: tokens of one window a prompt-wide call's CPU jobs take (a family whose
-    // products are prompt_windowed()), bounding the D2H input slice, the quantized activations
-    // and the compacted products of a window. 0 (the default): no prompt-width share -- calls
-    // wider than the family's whole-call limit leave every miss to the GPU. The product buffer
-    // holds the call's compacted products: product_bytes must cover the share's pairs x the
-    // product width x 4.
-    std::uint32_t prompt_window = 0;
-    // Prompt width, required with prompt_window: the routed experts a token takes (a call's
-    // tokens are pairs / prompt_top_k) and the bytes of one compacted product row -- one pair's
-    // product, the width compute_window() writes per scatter row.
+    // Prompt width, required when the family has prompt products: the routed experts a token
+    // takes (a call's tokens are pairs / prompt_top_k) and the bytes of one compacted product row
+    // (one pair's product, the width compute_window() writes per scatter row).
     std::uint32_t prompt_top_k = 0, prompt_row_bytes = 0;
-    // The bytes per token of each CPU input, parallel to the inputs begin() receives: a window's
-    // D2H copies the [token_begin, token_end) slice of every input into the window plane, the
+    // The bytes per token of each CPU input, parallel to the inputs begin() receives: a prompt's
+    // single D2H copy puts every input's complete [0, token_count) plane in the packed plane, the
     // inputs back to back at the cumulative strides. At most three (ExpertCpuOptions' inputs).
     std::vector<std::uint32_t> prompt_input_stride;
-    // A call of more tokens than this takes the window path; the family's whole-call limit, the
-    // most tokens its compute() serves. At most prompt_over_tokens the call's misses take the
+    // A call of more tokens than this takes the prompt-tile path; the family's whole-call limit,
+    // the most tokens its compute() serves. At most prompt_over_tokens the call's misses take the
     // decode split and compute() above.
     std::uint32_t prompt_over_tokens = 0;
     // The share of a prompt-width call's missing experts the CPU computes, in place of the decode
@@ -169,21 +161,20 @@ struct ExpertCpuOptions {
     // share, however wide the call.
     std::optional<double> prompt_share;
     bool prompt_balance = false;
-    // Receives the prompt share's per-call debug line (pairs, experts, jobs, windows, widest
-    // expert, bytes avoided, D2H/H2D, CPU and wall ms, the four phases, the rounds' host enqueue).
+    // Receives the prompt share's per-call debug line (pairs, experts, tiles, widest expert, bytes
+    // avoided, D2H/H2D, CPU and wall ms, the four phases, the rounds' host enqueue).
     // Empty: no line.
     DiagnosticObserver diagnostic;
 };
 
-// The prompt-window geometry of a family's CPU products: `hidden` wide, routing `top_k` a
-// token, products `row_bytes` a pair, inputs of `input_strides` bytes a token, whole calls of
-// at most `over_tokens` tokens. Sets the prompt fields of `cpu` from `prompt`, and raises its
-// product buffer to `product_bytes` (the compacted products of a whole chunk, capped).
+// The prompt geometry of a family's CPU products: `hidden` wide, routing `top_k` a token,
+// products `row_bytes` a pair, inputs of `input_strides` bytes a token, whole calls of at most
+// `over_tokens` tokens. Sets the prompt fields of `cpu` from `prompt`, and raises its product
+// buffer to `product_bytes` (the compacted products of a whole chunk, capped).
 inline void set_prompt_window(ExpertCpuOptions& cpu, const PromptCpuOptions& prompt, int hidden,
                               int top_k, std::uint32_t row_bytes,
                               std::vector<std::uint32_t> input_strides, std::uint32_t over_tokens,
                               std::uint64_t product_bytes) {
-    cpu.prompt_window = ExpertSplit::clamp_prefill_window(0);
     cpu.prompt_top_k  = std::uint32_t(top_k);
     cpu.prompt_row_bytes = row_bytes;
     cpu.prompt_input_stride = std::move(input_strides);
@@ -266,8 +257,8 @@ struct ExpertDeliveryStats {
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;
     // Missing experts and their pairs the CPU computed.
     std::uint64_t cpu_experts = 0, cpu_pairs = 0;
-    // Prompt-width share: the window inputs' bytes copied to the host and the compacted products'
-    // bytes copied back.
+    // Prompt-width share: the full input plane's bytes copied to the host and the compacted
+    // products' bytes copied back.
     std::uint64_t prompt_d2h_bytes = 0, prompt_h2d_bytes = 0;
     // Misses found already present in a layer bank (a prefetched layer, a repeated wide call).
     std::uint64_t bank_reuses = 0, prefetched_layers = 0;
@@ -392,9 +383,9 @@ public:
         // for the others. Null: the call took no CPU share. A wide call's stage runs these instead
         // of its ids, so the CPU's pairs cross no bus twice.
         const std::int32_t* run_ids = nullptr;
-        // With a prompt-window share (ExpertCpuOptions::prompt_window), after await(): the
-        // compacted products' scatter -- product row i of Call::products is the product of the
-        // call's pair scatter[i] -- and its row count on the device. Null: no window share.
+        // With a prompt-tile share, after await(): the compacted products' scatter -- product row
+        // i of Call::products is the product of the call's pair scatter[i] -- and its row count on
+        // the device. Null: no prompt-tile share.
         const std::int32_t* scatter      = nullptr;
         const std::int32_t* scatter_rows = nullptr;
     };

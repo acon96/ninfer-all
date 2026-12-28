@@ -564,7 +564,8 @@ struct HybridExpertOptions {
     std::optional<float> dma_share;
     std::uint32_t cpu_threads = 0; // automatic (cpu_spin_pool.h), or 1..256 within Windows affinity
     // GGUF host experts: share 0..1 of a single-chunk prompt's wide call's missing experts the
-    // CPU computes on the vector arithmetic, in token windows (Qwen3.8-Flash-Next, Qwen4 only).
+    // CPU computes on the vector arithmetic in expert-major tiles of at most 16 tokens
+    // (Qwen3.8-Flash-Next, Qwen4 only).
     // The prompt's last bits may then differ from a share-off run; a fixed share stays
     // reproducible run to run, a fitted one may not. Unset (default): off.
     std::optional<float> prefill_cpu_share;

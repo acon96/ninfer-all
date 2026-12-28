@@ -233,14 +233,14 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
     std::vector<std::vector<int>> exponents(work.experts.size());
     for (std::size_t i = 0; i < work.experts.size(); ++i) {
         std::size_t columns = 0;
-        for (int p = from; p < to; ++p) {
+        for (const auto p : work.scatter) {
             if (work.ids[std::size_t(p)] == work.experts[i]) { ++columns; }
         }
         exponents[i].assign(columns, 0);
     }
     const bool guard = gguf::vector_activation_f16_sums(ops::detail::gguf_type(layer.down));
     const auto stats = ops::gguf_window_experts(
-        window_layer, work.experts, work.blobs, work.ids,
+        window_layer, work.experts, work.blobs, work.ids, work.scatter,
         reinterpret_cast<const std::uint16_t*>(base), weights, work.token_begin, work.token_end,
         top_k_, hidden_, width_, reinterpret_cast<std::uint64_t*>(work.products), work.pool,
         backend_,

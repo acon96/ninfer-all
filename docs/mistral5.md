@@ -164,7 +164,7 @@ or a round of up to 64 requests' tokens, brings only the experts it routes to, a
 compute a share of those. A prompt step of 65 to 128 tokens runs as two such calls.
 `--expert-dma-share 1` turns the CPU's share off, and with it these calls past 16 tokens.
 A single-chunk prompt's wide call may instead leave a share of *every* missing expert to CPU
-threads in token windows (`--expert-prefill-cpu-share`, off by default), on host or disk experts,
+threads in expert-major tiles of at most 16 tokens (`--expert-prefill-cpu-share`, off by default), on host or disk experts,
 including with `--tensor-parallel`; the prompt's last bits may then differ from a share-off run,
 and the share disables itself once the prompt is wide enough that the activations and products it
 crosses cost more than the copies they save.

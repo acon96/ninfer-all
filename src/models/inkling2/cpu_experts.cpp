@@ -200,7 +200,7 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
     const ops::GgufWindowLayer window_layer{layer.gate_up, layer.down, layer.gate_up_row_bytes,
                                             layer.down_row_bytes};
     const auto stats = ops::gguf_window_experts(
-        window_layer, work.experts, work.blobs, work.ids,
+        window_layer, work.experts, work.blobs, work.ids, work.scatter,
         reinterpret_cast<const std::uint16_t*>(base), weights, work.token_begin, work.token_end,
         top_k_, hidden_, width_, reinterpret_cast<std::uint64_t*>(work.products), work.pool,
         backend_,

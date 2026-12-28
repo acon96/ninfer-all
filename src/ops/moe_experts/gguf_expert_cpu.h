@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/expert_limits.h"
+
 // Host-resident GGUF routed experts computed on the CPU, from the same stored blocks the GPU reads:
 // Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M,
 // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4, Agention's trellis types and TernaryNet's
@@ -140,8 +142,9 @@ private:
 
 // Tokens one weight pass of the vector rows serves. gguf_cpu_rows tiles a call holding more
 // tokens into blocks of this, so no caller issues several products itself; the scalar rows, kept
-// as the reference, take any count at an order of magnitude slower a token.
-inline constexpr int kGgufCpuVectorTokens = 16;
+// as the reference, take any count at an order of magnitude slower a token. Prompt offload uses
+// the same boundary when it makes its expert-pair jobs.
+inline constexpr int kGgufCpuVectorTokens = kCpuExpertTileTokens;
 
 
 // y[t * y_stride + r] = row r . x[t] for rows [row_begin, row_end) and every prepared token.
