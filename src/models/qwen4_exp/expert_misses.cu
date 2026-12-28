@@ -1349,23 +1349,12 @@ struct ExpertMisses::Impl {
         // The input is device memory produced before split_done. Copy the whole plane once and keep
         // this stream independent of the GPU's expert copies.
         CUDA_CHECK(cudaStreamWaitEvent(rank.window_copies, rank.split_done, 0));
-        CUDA_CHECK(cudaEventRecord(rank.win_copy_begun[0], rank.window_copies));
         CUDA_CHECK(cudaMemcpyAsync(plane, source, plane_bytes, cudaMemcpyDeviceToHost,
                                    rank.window_copies));
         rank.win_copy_bytes[0] = plane_bytes;
         CUDA_CHECK(cudaEventRecord(rank.win_copied[0], rank.window_copies));
         rank.prompt_d2h = plane_bytes;
         CUDA_CHECK(ninfer::wait_for_event(rank.win_copied[0]));
-        if (options.prefill_balance && plane_bytes != 0) {
-            float milliseconds = 0;
-            if (cudaEventElapsedTime(&milliseconds, rank.win_copy_begun[0],
-                                     rank.win_copied[0]) == cudaSuccess) {
-                rank.prompt_split.copied(double(plane_bytes) / 1e6,
-                                         std::max(0.5, 1e3 * double(milliseconds)));
-            } else {
-                (void)cudaGetLastError();
-            }
-        }
 
         std::int32_t first = 0;
         CpuPhases phases;
@@ -1921,6 +1910,11 @@ struct ExpertMisses::Impl {
                 float milliseconds = 0;
                 CUDA_CHECK(cudaEventElapsedTime(&milliseconds, rank.wide_copying, rank.wide_copied));
                 rank.wide_split.copied(rank.wide_megabytes, 1e3 * double(milliseconds));
+                // The link's line serves the prompt share too: the same bus carries its bulk H2D
+                // expert copies.
+                if (prefill_cpu && options.prefill_balance) {
+                    rank.prompt_split.copied(rank.wide_megabytes, 1e3 * double(milliseconds));
+                }
             } else {
                 (void)cudaGetLastError();
             }

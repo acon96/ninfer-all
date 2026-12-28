@@ -245,6 +245,11 @@ struct Core : Products {
         int* lent_local       = nullptr;
         B* lent_intermediate  = nullptr;
         void* lent_workspace  = nullptr;
+        // Pending delivery call initiated in send_experts() and completed in finish_peers(), so
+        // every rank's delivery->begin() is enqueued before any eager host wait_prepared() runs.
+        ExpertDelivery::Call pending_call{};
+        std::byte* pending_input = nullptr;
+        std::size_t pending_slot = 0;
 
         [[nodiscard]] int* ids() const { return lent ? lent_local : static_cast<int*>(local.p); }
         [[nodiscard]] B* products() const {
@@ -2063,8 +2068,10 @@ struct Core : Products {
     }
 
     // Rank 0's half of a call's exchange (routed_experts() collects it): the call's latent rows
-    // and routes go to every other device, which computes the rows of its experts' pairs on its
-    // own stream and replies with them.
+    // and routes go to every other device. For peers with a delivery, only delivery->begin() is
+    // enqueued here; finish_peers() awaits them after rank 0's delivery->begin() (and the mixer /
+    // shared MLP) have been enqueued, so all ranks' deliveries and CPU pools run concurrently
+    // instead of blocking the host thread inside wait_prepared() on peer 1 before rank 0 begins.
     void send_experts(const Layer& l, const B* down, const int* ids, int n) {
         const std::size_t pairs = std::size_t(n) * routes, rows = n * latent * sizeof(B);
         auto* in                = static_cast<std::byte*>(pack.p);
@@ -2093,15 +2100,33 @@ struct Core : Products {
                 exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
                 continue;
             }
-            // A narrow call's input reaches the CPU's share of its misses, whose rows join the
-            // part before the reply (the other devices' pairs' rows there are not read).
+            // A narrow or prompt-width call's input reaches the CPU's share of its misses, whose
+            // rows join the part before the reply (the other devices' pairs' rows there are not
+            // read).
             const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
-            const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream,
-                                                peer.cpu && (staged(n) || prompt_window_share_on(n))
-                                                    ? std::span(&in, 1)
-                                                    : std::span<const ExpertDelivery::Input>());
+            peer.pending_call = peer.delivery->begin(
+                l.bank, mine, std::uint32_t(pairs), peer.stream,
+                peer.cpu && (staged(n) || prompt_window_share_on(n))
+                    ? std::span(&in, 1)
+                    : std::span<const ExpertDelivery::Input>());
+            peer.pending_input = input;
+            peer.pending_slot  = slot;
+        }
+    }
+
+    // Completes the peer deliveries begun by send_experts(), after rank 0's own delivery->begin()
+    // has been published so all ranks' host services and CPU pools execute concurrently.
+    void finish_peers(const Layer& l, int n) {
+        const std::size_t pairs = std::size_t(n) * routes;
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            Peer& peer = peers[r];
+            if (!peer.delivery) { continue; }
+            RankBinding bind(device, r);
+            auto* mine               = peer.ids();
+            const auto [first, last] = ranges[r];
+            const auto& c            = peer.pending_call;
             held_products(l, *peer.delivery, c, int(last - first), mine,
-                          reinterpret_cast<const B*>(input), peer.products(),
+                          reinterpret_cast<const B*>(peer.pending_input), peer.products(),
                           static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
             if (c.cpu) {
                 if (c.scatter) {
@@ -2113,7 +2138,7 @@ struct Core : Products {
                                           peer.stream);
                 }
             }
-            exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+            exchange->reply(r, pairs * latent * sizeof(B), peer.pending_slot, peer.stream);
         }
     }
 
@@ -2273,6 +2298,7 @@ struct Core : Products {
                 }
             }
             if (!ranges.empty()) {
+                finish_peers(l, n);
                 const auto parts = exchange->collect(stream);
                 for (std::size_t r = 1; r < peers.size(); ++r) {
                     kernels::gather_rows<G>(static_cast<const B*>(parts[r - 1]), products, ids,

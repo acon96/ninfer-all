@@ -213,7 +213,8 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
                 out[r] = ops::gguf_cpu_detail::float_to_bf16(situ(g, u, gate_cap_, up_cap_));
             }
         },
-        [&](int pair, std::size_t, int) { return weights[std::size_t(pair) - from]; });
+        [&](int pair, std::size_t, int) { return weights[std::size_t(pair) - from]; },
+        work.tile_offsets);
     return {stats.bytes, stats.microseconds,
             ExpertCpuPhases{.quantize = stats.quantize, .gate_up = stats.gate_up,
                             .middle = stats.middle, .down = stats.down},

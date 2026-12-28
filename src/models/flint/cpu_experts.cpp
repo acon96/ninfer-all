@@ -231,12 +231,21 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
                                             layer.up_row_bytes};
     // The middle-overflow guard's exponent per (job, column), folded into the down weight.
     std::vector<std::vector<int>> exponents(work.experts.size());
-    for (std::size_t i = 0; i < work.experts.size(); ++i) {
-        std::size_t columns = 0;
-        for (const auto p : work.scatter) {
-            if (work.ids[std::size_t(p)] == work.experts[i]) { ++columns; }
+    if (!work.tile_offsets.empty()) {
+        if (work.tile_offsets.size() != work.experts.size() + 1) {
+            throw std::invalid_argument("Flint CPU experts: invalid tile offsets");
         }
-        exponents[i].assign(columns, 0);
+        for (std::size_t i = 0; i < work.experts.size(); ++i) {
+            exponents[i].assign(work.tile_offsets[i + 1] - work.tile_offsets[i], 0);
+        }
+    } else {
+        for (std::size_t i = 0; i < work.experts.size(); ++i) {
+            std::size_t columns = 0;
+            for (const auto p : work.scatter) {
+                if (work.ids[std::size_t(p)] == work.experts[i]) { ++columns; }
+            }
+            exponents[i].assign(columns, 0);
+        }
     }
     const bool guard = gguf::vector_activation_f16_sums(ops::detail::gguf_type(layer.down));
     const auto stats = ops::gguf_window_experts(
@@ -258,7 +267,8 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
         },
         [&](int pair, std::size_t job, int column) {
             return std::ldexp(weights[std::size_t(pair) - from], exponents[job][std::size_t(column)]);
-        });
+        },
+        work.tile_offsets);
     return {stats.bytes, stats.microseconds,
             ExpertCpuPhases{.quantize = stats.quantize, .gate_up = stats.gate_up,
                             .middle = stats.middle, .down = stats.down},

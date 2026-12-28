@@ -922,16 +922,29 @@ public:
     bool prompt_windowed() const override { return true; }
     Done compute(const Work& work) override { return {work.ids.size() * 4, 0}; }
     Done compute_window(const Work& work) override {
-        Tile tile;
-        tile.expert = work.experts[0];
-        tile.pairs.assign(work.scatter.begin(), work.scatter.end());
+        ++calls;
         const std::size_t bytes = std::size_t(work.token_end - work.token_begin) * 6;
-        tile.inputs.assign(work.inputs, work.inputs + bytes);
-        tiles.push_back(std::move(tile));
+        if (!work.tile_offsets.empty()) {
+            for (std::size_t i = 0; i < work.experts.size(); ++i) {
+                Tile tile;
+                tile.expert = work.experts[i];
+                const auto b = work.tile_offsets[i], e = work.tile_offsets[i + 1];
+                tile.pairs.assign(work.scatter.begin() + b, work.scatter.begin() + e);
+                tile.inputs.assign(work.inputs, work.inputs + bytes);
+                tiles.push_back(std::move(tile));
+            }
+        } else {
+            Tile tile;
+            tile.expert = work.experts[0];
+            tile.pairs.assign(work.scatter.begin(), work.scatter.end());
+            tile.inputs.assign(work.inputs, work.inputs + bytes);
+            tiles.push_back(std::move(tile));
+        }
         std::memset(work.products, 0, work.scatter.size() * 4);
         return {work.scatter.size() * 4, 0};
     }
     std::vector<Tile> tiles;
+    std::uint64_t calls = 0;
 };
 
 __global__ void partition(const std::int32_t* ids, const std::int32_t* cached, const std::int32_t* missing,
@@ -1096,7 +1109,7 @@ int prompt_tile_layout(DeviceContext& device, const std::filesystem::path& path)
     delivery.await(device.stream);
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
 
-    bool ok = echo.tiles.size() == 3;
+    bool ok = echo.calls == 1 && echo.tiles.size() == 3;
     std::vector<std::byte> want = first;
     want.insert(want.end(), second.begin(), second.end());
     for (std::size_t i = 0; i < echo.tiles.size() && i < 3; ++i) {
@@ -1106,7 +1119,8 @@ int prompt_tile_layout(DeviceContext& device, const std::filesystem::path& path)
         std::iota(pairs.begin(), pairs.end(), std::int32_t(begin));
         ok = ok && tile.expert == 0 && tile.pairs == pairs && tile.inputs == want;
     }
-    std::printf("prompt tiles: %zu %s\n", echo.tiles.size(), ok ? "PASS" : "FAIL");
+    std::printf("prompt tiles: %zu in %llu call %s\n", echo.tiles.size(),
+                (unsigned long long)echo.calls, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 

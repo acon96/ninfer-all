@@ -376,18 +376,25 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
             token_ids.push_back(token);
         }
     }
+    const bool tiled = !work.tile_offsets.empty();
+    if (tiled && (work.tile_offsets.size() != work.experts.size() + 1 ||
+                  work.tile_offsets.front() != 0 || work.tile_offsets.back() != work.scatter.size())) {
+        throw std::invalid_argument("Mistral 5 CPU experts: invalid tile offsets");
+    }
     const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);
     inputs_.resize(token_ids.size() * std::size_t(latent));
     const auto converted = Clock::now();
-    for (std::size_t i = 0; i < token_ids.size(); ++i) {
+    run(work.pool, token_ids.size(), [&](std::size_t i) {
         const auto* from_token = values + std::size_t(token_ids[i]) * latent;
         for (int r = 0; r < latent; ++r) {
             inputs_[i * std::size_t(latent) + r] =
                 std::bit_cast<float>(std::uint32_t(from_token[r]) << 16);
         }
-    }
+    });
     const double quantize_us =
-        std::chrono::duration<double, std::micro>(Clock::now() - converted).count();
+        std::chrono::duration<double, std::micro>(
+            (work.pool ? work.pool->finished() : Clock::now()) - converted)
+            .count();
     int widest = 0;
     groups_.clear();
     std::size_t columns = 0;
@@ -397,8 +404,7 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
         }
         bool open = false;
         int count = 0;
-        for (const auto p : work.scatter) {
-            if (work.ids[std::size_t(p)] != work.experts[i]) { continue; }
+        const auto add_pair = [&](int p) {
             ++count;
             if (!open || groups_.back().size == kCpuColumns) {
                 groups_.push_back({reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]),
@@ -410,6 +416,21 @@ ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
             }
             groups_.back().pairs[groups_.back().size++] = p;
             ++columns;
+        };
+        if (tiled) {
+            const std::uint32_t b = work.tile_offsets[i], e = work.tile_offsets[i + 1];
+            if (e < b) { throw std::invalid_argument("Mistral 5 CPU experts: unsorted tile offsets"); }
+            for (std::uint32_t r = b; r < e; ++r) {
+                const int p = work.scatter[r];
+                if (work.ids[std::size_t(p)] != work.experts[i]) {
+                    throw std::invalid_argument("Mistral 5 CPU experts: tile pair expert mismatch");
+                }
+                add_pair(p);
+            }
+        } else {
+            for (const auto p : work.scatter) {
+                if (work.ids[std::size_t(p)] == work.experts[i]) { add_pair(p); }
+            }
         }
         widest = std::max(widest, count);
     }
@@ -489,13 +510,14 @@ ExpertCpuProducts::Done CpuExperts::compute_window_blocks(const Work& work) {
     // The tile's scatter maps each call pair to its compacted product row.
     std::vector<int> row_of;
     const int prod_rows = prompt_row_map(work, from, to, row_of);
+    const bool tiled    = !work.tile_offsets.empty();
+    if (tiled && (work.tile_offsets.size() != work.experts.size() + 1 ||
+                  work.tile_offsets.front() != 0 || work.tile_offsets.back() != work.scatter.size())) {
+        throw std::invalid_argument("Mistral 5 CPU experts: invalid tile offsets");
+    }
     int widest = 0;
     const std::size_t count = work.experts.size();
     if (jobs_.size() < count) { jobs_.resize(count); }
-    std::vector<std::size_t> active;
-    active.reserve(count);
-    std::vector<RowPart> parts;
-    const auto setup = Clock::now();
     for (std::size_t i = 0; i < count; ++i) {
         Job& job = jobs_[i];
         if (work.blobs[i].size() < 2) {
@@ -504,30 +526,63 @@ ExpertCpuProducts::Done CpuExperts::compute_window_blocks(const Work& work) {
         job.up   = reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]);
         job.down = reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]);
         job.pairs.clear();
-        for (const auto p : work.scatter) {
-            if (work.ids[std::size_t(p)] == work.experts[i]) { job.pairs.push_back(p); }
+    }
+    if (tiled) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t b = work.tile_offsets[i], e = work.tile_offsets[i + 1];
+            if (e < b) { throw std::invalid_argument("Mistral 5 CPU experts: unsorted tile offsets"); }
+            Job& job = jobs_[i];
+            job.pairs.reserve(e - b);
+            for (std::uint32_t r = b; r < e; ++r) {
+                const int p = work.scatter[r];
+                if (work.ids[std::size_t(p)] != work.experts[i]) {
+                    throw std::invalid_argument("Mistral 5 CPU experts: tile pair expert mismatch");
+                }
+                job.pairs.push_back(p);
+            }
         }
+    } else {
+        const int largest = *std::max_element(work.experts.begin(), work.experts.end());
+        std::vector<int> job_of(std::size_t(largest) + 1, -1);
+        for (std::size_t i = 0; i < count; ++i) { job_of[std::size_t(work.experts[i])] = int(i); }
+        for (const auto p : work.scatter) {
+            const int j = job_of[std::size_t(work.ids[std::size_t(p)])];
+            if (j >= 0) { jobs_[std::size_t(j)].pairs.push_back(p); }
+        }
+    }
+    std::vector<std::size_t> active;
+    active.reserve(count);
+    std::vector<RowPart> parts;
+    std::vector<std::pair<std::size_t, int>> q_cols;
+    q_cols.reserve(work.scatter.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        Job& job = jobs_[i];
         const int columns = int(job.pairs.size());
         if (columns == 0) { continue; }
         active.push_back(i);
-        widest            = std::max(widest, columns);
+        widest = std::max(widest, columns);
         job.input.fit(columns, latent);
         job.middle.fit(columns, width);
         job.input.reset(format.up, columns);
-        for (int c = 0; c < columns; ++c) {
-            job.input.quantize_bf16(c,
-                                    values + std::size_t(job.pairs[std::size_t(c)] / routes_ -
-                                                         work.token_begin) *
-                                                 latent,
-                                    0, job.input.groups());
-        }
         job.middle.reset(format.down, columns);
         job.rows.resize(std::size_t(columns) * std::max(width, latent));
         job.activated.resize(std::size_t(columns) * width);
         parts.push_back({width, ExpertSplit::cpu_work(1.0, columns)});
+        for (int c = 0; c < columns; ++c) { q_cols.emplace_back(i, c); }
     }
+    const auto q_begun = Clock::now();
+    run(work.pool, q_cols.size(), [&](std::size_t index) {
+        const auto [i, c] = q_cols[index];
+        Job& job          = jobs_[i];
+        job.input.quantize_bf16(
+            c,
+            values + std::size_t(job.pairs[std::size_t(c)] / routes_ - work.token_begin) * latent,
+            0, job.input.groups());
+    });
     const double quantize_us =
-        std::chrono::duration<double, std::micro>(Clock::now() - setup).count();
+        std::chrono::duration<double, std::micro>(
+            (work.pool ? work.pool->finished() : Clock::now()) - q_begun)
+            .count();
     const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
     // Quanta of 32 rows: the middles' quantization groups lie in one task.
     auto tasks = row_tasks(parts, threads, 32);

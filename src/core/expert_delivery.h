@@ -89,11 +89,17 @@ public:
         std::byte* products     = nullptr; // ExpertCpuOptions::product_bytes
         CpuSpinPool* pool       = nullptr; // the service thread and its pinned workers
         // compute_window() only: the call's token range [token_begin, token_end), which is the
-        // whole prompt plane for a prompt tile, and the tile's scatter map of compacted products --
+        // whole prompt plane for a prompt call, and the compacted products' scatter map --
         // product row i is the product of the call's pair scatter[i] (an index into the call's ids).
+        // When `tile_offsets` is non-empty (length `experts.size() + 1`), `experts` and `blobs` list
+        // each expert-major tile (at most kCpuExpertTileTokens distinct tokens per tile; an expert
+        // with more tokens appears in consecutive tiles) and tile `i` owns the slice
+        // `scatter[tile_offsets[i] .. tile_offsets[i + 1])`. When `tile_offsets` is empty, each
+        // entry of `experts` is a distinct expert taking every matching pair in `scatter`.
         // Empty in compute()'s whole-call Work, whose products are pair-indexed as today.
         std::int32_t token_begin = 0, token_end = 0;
         std::span<const std::int32_t> scatter;
+        std::span<const std::uint32_t> tile_offsets;
     };
 
     struct Done {
@@ -101,8 +107,8 @@ public:
         // ExpertCpuOptions::product_bytes): only those reach the device.
         std::size_t bytes   = 0;
         double microseconds = 0; // the products' time: the phases only, never a copy wait
-        // compute_window() only: the phases' split, the tile's active job count and its widest
-        // expert's pairs (the delivery takes the call's max and sums for its debug line).
+        // compute_window() only: the phases' split, the active job count and the widest tile's
+        // pairs (for the delivery's debug line).
         ExpertCpuPhases phases;
         std::uint32_t jobs   = 0;
         int widest           = 0;
@@ -111,11 +117,13 @@ public:
     // Writes the products of the pairs routed to work.experts. Runs on the delivery's service
     // thread, after the call's copies are issued.
     virtual Done compute(const Work& work) = 0;
-    // One expert-major prompt tile (prompt_windowed()): the products of the tile's pairs in
-    // work.scatter, written compactly into work.products in that order -- row i is the product of
-    // call pair work.scatter[i]. The family's second stage adds them through the scatter map into
-    // its fixed-point sum, which integer addition keeps independent of tile order. work.inputs
-    // points at the full prompt input plane; work.token_begin/end delimit that plane. Runs on the
+    // Prompt-width CPU products (prompt_windowed()): the products of the pairs in work.scatter,
+    // written compactly into work.products in that order -- row i is the product of call pair
+    // work.scatter[i]. All expert-major tiles of a prompt call may be submitted together in one
+    // call (through work.tile_offsets) so the spin pool executes all tiles in parallel with one
+    // barrier per phase. The family's second stage adds them through the scatter map into its
+    // fixed-point sum, which integer addition keeps independent of tile order. work.inputs points
+    // at the full prompt input plane; work.token_begin/end delimit that plane. Runs on the
     // delivery's service thread like compute(). Unsupported without prompt_windowed().
     virtual Done compute_window(const Work& work) {
         (void)work;
