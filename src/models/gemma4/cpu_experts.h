@@ -47,7 +47,13 @@ public:
     [[nodiscard]] std::size_t product_bytes() const;
 
     [[nodiscard]] bool supports(std::size_t layer) const override;
+    // A prompt-width call's misses compute in the delivery's token windows (compute_window()).
+    [[nodiscard]] bool prompt_windowed() const override { return true; }
     Done compute(const Work& work) override;
+    // One window: work.token_begin..token_end's tokens' BF16 rows at work.inputs (the plane's
+    // first input), the CPU pairs' weighted down products compacted into work.products in the
+    // window's pair order (row i of work.scatter), int64 2^-32 fixed point, `hidden` each.
+    Done compute_window(const Work& work) override;
 
 private:
     struct Job {

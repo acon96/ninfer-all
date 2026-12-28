@@ -1,4 +1,5 @@
 #include "models/flint/cpu_experts.h"
+#include "ops/moe_experts/gguf_window_experts.h"
 
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
@@ -210,6 +211,58 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     return {
         std::size_t(tokens) * hidden_ * 8,
         std::chrono::duration<double, std::micro>(rows_done - started + (done - middle)).count()};
+}
+
+
+ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
+    const CpuExpertLayer& layer = layers_.at(work.layer);
+    const int pairs = int(work.ids.size());
+    const int from  = std::max(0, work.token_begin * top_k_);
+    const int to    = std::min(pairs, work.token_end * top_k_);
+    if (work.token_end - work.token_begin <= 0 || from >= to || (to - from) % top_k_ != 0 ||
+        work.experts.empty()) {
+        throw std::invalid_argument("Flint CPU experts: a window of whole tokens");
+    }
+    const auto* base       = reinterpret_cast<const std::uint8_t*>(work.inputs);
+    const std::size_t xb_bytes = std::size_t(work.token_end - work.token_begin) * hidden_ * 2;
+    const auto* weights    = reinterpret_cast<const float*>(base + xb_bytes);
+    const ops::GgufWindowLayer window_layer{layer.gate_up, layer.down, layer.gate_up_row_bytes,
+                                            layer.down_row_bytes, layer.split, layer.up,
+                                            layer.up_row_bytes};
+    // The middle-overflow guard's exponent per (job, column), folded into the down weight.
+    std::vector<std::vector<int>> exponents(work.experts.size());
+    for (std::size_t i = 0; i < work.experts.size(); ++i) {
+        std::size_t columns = 0;
+        for (int p = from; p < to; ++p) {
+            if (work.ids[std::size_t(p)] == work.experts[i]) { ++columns; }
+        }
+        exponents[i].assign(columns, 0);
+    }
+    const bool guard = gguf::vector_activation_f16_sums(ops::detail::gguf_type(layer.down));
+    const auto stats = ops::gguf_window_experts(
+        window_layer, work.experts, work.blobs, work.ids,
+        reinterpret_cast<const std::uint16_t*>(base), weights, work.token_begin, work.token_end,
+        top_k_, hidden_, width_, reinterpret_cast<std::uint64_t*>(work.products), work.pool,
+        backend_,
+        [&](float* gate, float* up, std::size_t w, int, int, std::size_t job, int column,
+            std::uint16_t* out) {
+            if (!layer.scales.empty()) {
+                const float* factor = layer.scales.data() + 3 * std::size_t(work.experts[job]);
+                for (std::size_t r = 0; r < w; ++r) {
+                    gate[r] *= factor[0];
+                    up[r] *= factor[1];
+                }
+            }
+            ops::gguf_cpu_swiglu_bf16(gate, up, w, out, backend_);
+            if (guard) { exponents[job][std::size_t(column)] = guard_middle(out, int(w)); }
+        },
+        [&](int pair, std::size_t job, int column) {
+            return std::ldexp(weights[std::size_t(pair) - from], exponents[job][std::size_t(column)]);
+        });
+    return {stats.bytes, stats.microseconds,
+            ExpertCpuPhases{.quantize = stats.quantize, .gate_up = stats.gate_up,
+                            .middle = stats.middle, .down = stats.down},
+            stats.jobs, stats.widest};
 }
 
 } // namespace ninfer::models::flint

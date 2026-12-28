@@ -211,7 +211,7 @@ GgufWindowStats gguf_window_experts(const GgufWindowLayer& layer,
             const GgufCpuMatrix w{layer.down, job.down, layer.down_row_bytes, hidden, width};
             gguf_cpu_rows(w, job.middle, begin, end, job.rows.data(), std::size_t(hidden), backend);
             for (std::size_t j = 0; j < job.pairs.size(); ++j) {
-                const float wgt = weight(job.pairs[j], j);
+                const float wgt = weight(job.pairs[j], i, j);
                 const float* row = job.rows.data() + j * hidden;
                 auto* to = products + std::size_t(row_of[std::size_t(job.pairs[j]) - from]) * hidden;
                 for (int r = begin; r < end; ++r) {

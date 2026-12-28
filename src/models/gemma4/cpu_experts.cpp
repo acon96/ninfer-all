@@ -1,4 +1,5 @@
 #include "models/gemma4/cpu_experts.h"
+#include "ops/moe_experts/gguf_window_experts.h"
 
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
@@ -165,6 +166,37 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     return {
         std::size_t(tokens) * hidden_ * 8,
         std::chrono::duration<double, std::micro>(rows_done - started + (done - middle)).count()};
+}
+
+
+ExpertCpuProducts::Done CpuExperts::compute_window(const Work& work) {
+    const CpuExpertLayer& layer = layers_.at(work.layer);
+    const int pairs = int(work.ids.size());
+    const int from  = std::max(0, work.token_begin * top_k_);
+    const int to    = std::min(pairs, work.token_end * top_k_);
+    if (work.token_end - work.token_begin <= 0 || from >= to || (to - from) % top_k_ != 0 ||
+        work.experts.empty()) {
+        throw std::invalid_argument("Gemma 4 CPU experts: a window of whole tokens");
+    }
+    const auto* base    = reinterpret_cast<const std::uint8_t*>(work.inputs);
+    const std::size_t xb_bytes = std::size_t(work.token_end - work.token_begin) * hidden_ * 2;
+    const auto* weights = reinterpret_cast<const float*>(base + xb_bytes);
+    const ops::GgufWindowLayer window_layer{layer.gate_up, layer.down, layer.gate_up_row_bytes,
+                                            layer.down_row_bytes};
+    const auto stats = ops::gguf_window_experts(
+        window_layer, work.experts, work.blobs, work.ids,
+        reinterpret_cast<const std::uint16_t*>(base), weights, work.token_begin, work.token_end,
+        top_k_, hidden_, width_, reinterpret_cast<std::uint64_t*>(work.products), work.pool,
+        backend_,
+        [&](const float* gate, const float* up, std::size_t w, int, int, std::size_t, int,
+            std::uint16_t* out) {
+            ops::gguf_cpu_geglu_bf16(gate, up, w, out, backend_);
+        },
+        [&](int pair, std::size_t, int) { return weights[std::size_t(pair) - from]; });
+    return {stats.bytes, stats.microseconds,
+            ExpertCpuPhases{.quantize = stats.quantize, .gate_up = stats.gate_up,
+                            .middle = stats.middle, .down = stats.down},
+            stats.jobs, stats.widest};
 }
 
 } // namespace ninfer::models::gemma4

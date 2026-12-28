@@ -184,10 +184,12 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads != 0 ||
-         (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty())) {
-        throw std::invalid_argument("expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk), except "
-                                    "a profile for --expert-placement hot");
+         (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty() ||
+         hybrid.prefill_cpu_share || hybrid.prefill_cpu_balance)) {
+        throw std::invalid_argument("expert DMA shares, CPU threads, prompt shares and routing "
+                                    "profiles require host or disk experts "
+                                    "(--expert-residency host|disk), except a profile for "
+                                    "--expert-placement hot");
     }
     if (hot && !options.tensor_parallel) {
         throw std::invalid_argument("--expert-placement needs --tensor-parallel");
@@ -290,6 +292,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_cpu_threads = hybrid.cpu_threads;
+    executor.expert_prefill_cpu_share   = hybrid.prefill_cpu_share;
+    executor.expert_prefill_cpu_balance = hybrid.prefill_cpu_balance;
+    executor.diagnostic                 = options.diagnostic_observer;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
     executor.sampled_drafts     = options.gumbel_sampling;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
